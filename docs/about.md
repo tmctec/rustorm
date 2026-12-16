@@ -14,7 +14,7 @@ stormssh is Python 2/3-era code and ssh-config is Ruby; neither project is maint
 
 ## Direction
 
-rustorm starts as a CLI, the same shape as stormssh's command set. Once the CLI is solid, it merges with another project to grow a graphical interface around the same core. The `--json` output on read commands (see `docs/cli.md`) exists for that GUI to consume; it is not a general scripting feature bolted on after the fact.
+The CLI has the shape of stormssh's command set, and the interfaces sit on the same core, so a change made in any of them writes the same bytes. `--json` on the read commands (see `docs/cli.md`) serves scripts and other programs.
 
 ## Licensing rule
 
@@ -26,13 +26,13 @@ rustorm depends only on permissively licensed crates: MIT, Apache-2.0, BSD, ISC,
 
 ## Status
 
-rustorm is in the definition stage. No Rust code or Cargo project exists yet. `docs/cli.md` is the contract the implementation will be built against, with its Decisions table (D1 through D20) settled and binding.
+rustorm is four programs over one core: the `rustorm` command line, the `rustorm-tui` terminal UI, and the `rustorm-gui` and `rustorm-gpui` desktop windows. `docs/cli.md` is the contract they follow, and its Decisions table is binding. Their test suites pass on macOS, Linux and Windows.
 
-The feature-exclusion review is complete: `docs/features.md` marks 45 capabilities as ported and 6 as not, by id. rustorm has no web UI, no web JSON routes, no embeddable library, no companion apps, no comma-joined multi-name `edit`, and no `-` value that deletes a key. `--json` on the read commands is the machine interface the GUI project consumes.
+`docs/features.md` lists every capability by id and says whether rustorm has it. rustorm has no web UI, no web JSON routes, no embeddable library, no comma-joined multi-name `edit`, and no `-` value that deletes a key.
 
 ## Read next
 
 - `docs/features.md` — the full feature inventory, numbered F-NN, with origin and status per feature.
-- `docs/cli.md` — the command-line reference and the Decisions table (D1-D20).
+- `docs/cli.md` — the command-line reference and the Decisions table.
 - `docs/functionality.md` — how the config-file parser, sections and defaults behave.
 - `docs/prd.md` — the product requirements this implementation is scoped against.

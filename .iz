@@ -22,3 +22,106 @@ address = "127.0.0.1"
 [[machine.sshd-proof.provision]]
 type = "shell"
 inline = ["mkdir -p /run/sshd"]
+
+# Linux build guest for the cross-OS proof of rustorm-gpui and the Go TUI.
+# Holds gpui's X11/Wayland/Vulkan/fontconfig build dependencies, rustup
+# stable and Go; the working tree is copied in with `git archive`.
+[machine.rustorm-linux]
+provider = "incus"
+kind = "vm"
+os = "ubuntu"
+osversion = "24.04"
+image = "images:ubuntu/24.04/cloud"
+needs = { kind = "vm" }
+resources = { cpus = 6, memory = "12GiB", disk = "60GiB" }
+labels = { project = "rustorm", role = "cross-os" }
+packages = [
+  "build-essential", "pkg-config", "clang", "cmake", "git", "curl", "ca-certificates", "jq", "expect",
+  "libssl-dev", "libfontconfig-dev", "libfreetype-dev", "libxkbcommon-dev",
+  "libxkbcommon-x11-dev", "libwayland-dev", "libvulkan-dev", "libx11-dev",
+  "libx11-xcb-dev", "libxcb1-dev", "libxcb-xkb-dev", "libxcb-randr0-dev",
+  "libxcb-render0-dev", "libxcb-shape0-dev", "libxcb-xfixes0-dev", "libzstd-dev",
+  "libasound2-dev", "mesa-vulkan-drivers",
+]
+
+# Builds and tests run as `builder`: the core suite checks that a 0444 file
+# refuses a write, which root bypasses.
+[[machine.rustorm-linux.user]]
+name = "builder"
+shell = "/bin/bash"
+
+[[machine.rustorm-linux.provision]]
+id = "rustup"
+type = "shell"
+inline = [
+  "su - builder -c 'curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable'",
+]
+
+[[machine.rustorm-linux.provision]]
+id = "go"
+type = "shell"
+inline = [
+  "curl -sSfL https://go.dev/dl/go1.27.3.linux-amd64.tar.gz -o /tmp/go.tgz",
+  "rm -rf /usr/local/go && tar -C /usr/local -xzf /tmp/go.tgz && rm /tmp/go.tgz",
+]
+
+# Windows 11 build guest for the same proof. The image carries the Incus agent;
+# provision installs Git, rustup with clippy, Go, the MSVC build tools, and the
+# jq and Python with PyYAML that the CLI suite parses its output with.
+[machine.rustorm-windows]
+provider = "incus"
+kind = "vm"
+os = "windows"
+osversion = "11"
+image = "windows-base"
+needs = { kind = "vm", arch = "amd64" }
+resources = { cpus = 6, memory = "12GiB", disk = "100GiB" }
+labels = { project = "rustorm", role = "cross-os" }
+
+# The image has no winget, so provision downloads each toolchain directly.
+# Commands run as SYSTEM; RUSTUP_HOME and CARGO_HOME live under C:\rust.
+[[machine.rustorm-windows.provision]]
+id = "grow-c"
+type = "shell"
+inline = [
+  '$max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax; if ((Get-Partition -DriveLetter C).Size -lt $max) { Resize-Partition -DriveLetter C -Size $max }',
+]
+
+[[machine.rustorm-windows.provision]]
+id = "msvc"
+type = "shell"
+inline = [
+  '$ProgressPreference = "SilentlyContinue"; if (-not (Test-Path "C:\BuildTools\VC\Tools\MSVC")) { Invoke-WebRequest https://aka.ms/vs/17/release/vs_buildtools.exe -OutFile C:\vs_buildtools.exe; $p = Start-Process C:\vs_buildtools.exe -ArgumentList "--quiet","--wait","--norestart","--nocache","--installPath","C:\BuildTools","--add","Microsoft.VisualStudio.Workload.VCTools","--includeRecommended" -Wait -PassThru; if ($p.ExitCode -notin 0,3010) { exit $p.ExitCode } }',
+]
+
+[[machine.rustorm-windows.provision]]
+id = "git"
+type = "shell"
+inline = [
+  '$ProgressPreference = "SilentlyContinue"; if (-not (Test-Path C:\Git\cmd\git.exe)) { Invoke-WebRequest https://github.com/git-for-windows/git/releases/download/v2.51.0.windows.1/MinGit-2.51.0-64-bit.zip -OutFile C:\mingit.zip; Expand-Archive C:\mingit.zip C:\Git -Force; Remove-Item C:\mingit.zip }',
+]
+
+[[machine.rustorm-windows.provision]]
+id = "go"
+type = "shell"
+inline = [
+  '$ProgressPreference = "SilentlyContinue"; if (-not (Test-Path C:\Go\bin\go.exe)) { Invoke-WebRequest https://go.dev/dl/go1.27.3.windows-amd64.zip -OutFile C:\go.zip; Expand-Archive C:\go.zip C:\ -Force; Remove-Item C:\go.zip }',
+]
+
+[[machine.rustorm-windows.provision]]
+id = "rustup"
+type = "shell"
+inline = [
+  '$ProgressPreference = "SilentlyContinue"; $env:RUSTUP_HOME = "C:\rust\rustup"; $env:CARGO_HOME = "C:\rust\cargo"; [Environment]::SetEnvironmentVariable("RUSTUP_HOME", $env:RUSTUP_HOME, "Machine"); [Environment]::SetEnvironmentVariable("CARGO_HOME", $env:CARGO_HOME, "Machine"); if (-not (Test-Path C:\rust\cargo\bin\cargo.exe)) { Invoke-WebRequest https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe -OutFile C:\rustup-init.exe; C:\rustup-init.exe -y --profile minimal --default-toolchain stable --no-modify-path; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }',
+  '$env:RUSTUP_HOME = "C:\rust\rustup"; $env:CARGO_HOME = "C:\rust\cargo"; C:\rust\cargo\bin\rustup.exe component add clippy; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }',
+  '$path = [Environment]::GetEnvironmentVariable("Path", "Machine"); foreach ($d in "C:\rust\cargo\bin", "C:\Go\bin", "C:\Git\cmd", "C:\work\tools", "C:\work\tools\py") { if ($path -notlike "*$d*") { $path = "$path;$d" } }; [Environment]::SetEnvironmentVariable("Path", $path, "Machine")',
+]
+
+[[machine.rustorm-windows.provision]]
+id = "test-tools"
+type = "shell"
+inline = [
+  '$ProgressPreference = "SilentlyContinue"; New-Item -ItemType Directory -Force C:\work\tools | Out-Null; if (-not (Test-Path C:\work\tools\jq.exe)) { Invoke-WebRequest https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-windows-amd64.exe -OutFile C:\work\tools\jq.exe }',
+  '$ProgressPreference = "SilentlyContinue"; if (-not (Test-Path C:\work\tools\py\python3.exe)) { Invoke-WebRequest https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip -OutFile C:\work\tools\py.zip; Expand-Archive C:\work\tools\py.zip C:\work\tools\py -Force; Copy-Item C:\work\tools\py\python.exe C:\work\tools\py\python3.exe; Remove-Item C:\work\tools\py.zip }',
+  '$ProgressPreference = "SilentlyContinue"; if (-not (Test-Path C:\work\tools\py\yaml)) { $f = (Invoke-RestMethod https://pypi.org/pypi/PyYAML/6.0.2/json).urls | Where-Object filename -eq "PyYAML-6.0.2-cp312-cp312-win_amd64.whl"; Invoke-WebRequest $f.url -OutFile C:\work\tools\yaml.zip; Expand-Archive C:\work\tools\yaml.zip C:\work\tools\py -Force; Remove-Item C:\work\tools\yaml.zip }; & C:\work\tools\py\python3.exe -c "import yaml"; exit $LASTEXITCODE',
+]

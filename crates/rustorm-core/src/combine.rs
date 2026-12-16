@@ -21,10 +21,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::include::{glob_match, resolve_include};
+use crate::include::{pattern_loads, resolve_include};
 use crate::io::{absolute_path, write_text, ConfigFile, WriteOptions};
-use crate::model::{split_patterns, Config, Entry, HostBlock, HostLocation, Line};
-use crate::reconcile::{move_to_retired, retired_destination};
+use crate::model::{split_patterns, Banner, Config, Entry, HostBlock, HostLocation, Line, Section};
+use crate::ops::Env;
+use crate::reconcile::{move_to_retired, retired_destination, take_copy};
+use crate::resolve::{block_of, Outcome, ResolvePlan, Rule};
+use crate::workspace::Workspace;
 use crate::{keys, Error, Result};
 
 /// What `combine` does with a host name that two inputs define.
@@ -38,6 +41,9 @@ pub enum OnConflict {
     Keep,
     /// Put the later file's block in the earlier block's place.
     Replace,
+    /// Resolve each conflict automatically (D39–D41); a conflict that
+    /// needs you leaves nothing written.
+    Auto,
 }
 
 impl std::str::FromStr for OnConflict {
@@ -48,8 +54,9 @@ impl std::str::FromStr for OnConflict {
             "fail" => Ok(OnConflict::Fail),
             "keep" => Ok(OnConflict::Keep),
             "replace" => Ok(OnConflict::Replace),
+            "auto" => Ok(OnConflict::Auto),
             other => Err(Error::Usage(format!(
-                "{other} is not a conflict policy; use fail, keep or replace."
+                "{other} is not a conflict policy; use auto, fail, keep or replace."
             ))),
         }
     }
@@ -105,6 +112,30 @@ pub struct Conflict {
     pub second: PathBuf,
 }
 
+/// A conflict automatic resolution left for the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NeedYou {
+    /// The duplicated name.
+    pub name: String,
+    /// The earlier file.
+    pub first: PathBuf,
+    /// The later file.
+    pub second: PathBuf,
+    /// Why it needs you: `need you: User differs; not probed`.
+    pub reason: String,
+}
+
+/// A conflict automatic resolution decided.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AutoResolved {
+    /// The duplicated name.
+    pub name: String,
+    /// The rule that decided it.
+    pub rule: Rule,
+    /// `<rule>: <what happens>`.
+    pub reason: String,
+}
+
 /// A `Host *` key the base lacked and gained from a later file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DefaultsAdded {
@@ -157,15 +188,33 @@ pub struct CombineReport {
     pub skipped: Vec<DefaultsSkipped>,
     /// `Include` lines that still load an input.
     pub includes: Vec<IncludeWarning>,
+    /// Hosts resolved automatically under `--on-conflict auto`, one per
+    /// duplicate set, in merge order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub resolved: Vec<AutoResolved>,
+    /// Under `--on-conflict auto`, the conflicts left for the user.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub need_you: Vec<NeedYou>,
 }
 
 impl CombineReport {
     /// `combined N files into OUTPUT: H hosts, S sections, C conflicts.`, or
     /// without `into OUTPUT` when `output` is `None` (`--stdout`).
+    /// With automatic resolutions it ends `C conflicts (N resolved
+    /// automatically, M need you).`
     pub fn summary(&self, output: Option<&Path>) -> String {
         let into = output.map_or(String::new(), |p| format!(" into {}", p.display()));
+        let auto = if self.resolved.is_empty() && self.need_you.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " ({} resolved automatically, {} need you)",
+                self.resolved.len(),
+                self.need_you.len()
+            )
+        };
         format!(
-            "combined {}{into}: {}, {}, {}.",
+            "combined {}{into}: {}, {}, {}{auto}.",
             plural(self.files, "file"),
             plural(self.hosts, "host"),
             plural(self.sections, "section"),
@@ -221,16 +270,35 @@ pub(crate) fn undecided_message(conflicts: &[Conflict]) -> String {
     )
 }
 
-fn absolute(path: &Path) -> String {
-    if path.is_absolute() {
-        path.display().to_string()
-    } else {
-        std::env::current_dir()
-            .map(|d| d.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-            .display()
-            .to_string()
-    }
+/// The message of [`Error::CombineNeedYou`]: one headline, then one
+/// indented `name: reason` line per conflict.
+pub(crate) fn need_you_message(items: &[NeedYou]) -> String {
+    let n = items.len();
+    let lines: String = items
+        .iter()
+        .map(|c| format!("\n  {}: {}", c.name, c.reason))
+        .collect();
+    format!(
+        "{} {} you; nothing written. Name {} with --keep or --replace.{lines}",
+        plural(n, "conflict"),
+        if n == 1 { "needs" } else { "need" },
+        if n == 1 { "it" } else { "them" },
+    )
+}
+
+/// The automatic resolution plan of `inputs`, unprobed: the inputs as one
+/// workspace in the order given, the base first.
+pub(crate) fn auto_plan(inputs: &[CombineInput], home: Option<&Path>) -> ResolvePlan {
+    let files = inputs
+        .iter()
+        .map(|i| ConfigFile {
+            path: i.path.clone(),
+            config: i.config.clone(),
+            original: i.config.render(),
+            existed: true,
+        })
+        .collect();
+    Workspace::from_files(files, home).resolve_plan(None, &Env::default())
 }
 
 /// Every `Include` pattern in `config`, as written. ssh honors `Include`
@@ -252,7 +320,7 @@ fn include_warnings(inputs: &[CombineInput], home: Option<&Path>) -> Vec<Include
                 continue;
             };
             for (j, other) in inputs.iter().enumerate() {
-                if i != j && glob_match(&resolved, &absolute(&other.path)) {
+                if i != j && pattern_loads(&resolved, &other.path) {
                     out.push(IncludeWarning {
                         pattern: pattern.clone(),
                         file: input.path.clone(),
@@ -294,6 +362,10 @@ struct Merger<'a> {
     result: Config,
     policy: OnConflict,
     decisions: &'a HostDecisions,
+    /// The automatic plan under [`OnConflict::Auto`].
+    plan: Option<&'a ResolvePlan>,
+    /// Plan items already installed or counted.
+    counted: HashSet<usize>,
     /// Decision keys that named a conflict.
     used: HashSet<String>,
     /// Every name in the result so far and the file that defined it.
@@ -301,6 +373,63 @@ struct Merger<'a> {
     report: CombineReport,
     /// Every conflict with both blocks and its decision, in merge order.
     previews: Vec<PreviewConflict>,
+    /// Per-host merged blocks, consulted before `decisions`.
+    merged: &'a BTreeMap<String, String>,
+}
+
+/// What a request adds to the plain merge: the section each input's hosts
+/// join, and the merged blocks that settle conflicts.
+#[derive(Default)]
+struct Shape<'a> {
+    /// One per input, in order: the section every host of that input
+    /// joins.
+    sections: Vec<Option<String>>,
+    /// Host name to the block text that takes the earlier block's place.
+    merged: Option<&'a BTreeMap<String, String>>,
+}
+
+/// Moves every host of `config` (`Host *` excepted) into section `name`.
+/// A file without sections gets `name` as its only section, the
+/// catch-all; in a file with sections, the sections fold into `name`.
+fn fold_into_section(config: &mut Config, name: &str) {
+    if !config.has_sections() {
+        let has_host = config.hosts().iter().any(|h| !h.is_defaults());
+        if !has_host {
+            config.ensure_section(name);
+            return;
+        }
+        let i = config.ensure_section("other");
+        config.sections[i].banner = Banner::generate(name);
+        return;
+    }
+    let mut stray: Vec<HostBlock> = Vec::new();
+    let locs: Vec<HostLocation> = config
+        .host_locations()
+        .into_iter()
+        .filter(|l| l.section.is_none() && !config.host(*l).is_defaults())
+        .collect();
+    for l in locs.into_iter().rev() {
+        stray.push(config.remove_host(l));
+    }
+    stray.reverse();
+    let mut folded = Section::new(name);
+    for section in std::mem::take(&mut config.sections) {
+        for e in section.entries {
+            if e.is_blank_line() && folded.entries.last().is_some_and(Entry::is_blank_line) {
+                continue;
+            }
+            folded.entries.push(e);
+        }
+    }
+    for mut h in stray {
+        h.last_line_mut().ensure_terminated();
+        if folded.entries.last().is_some_and(|e| !e.is_blank_line()) {
+            folded.entries.push(Entry::Line(Line::blank()));
+        }
+        folded.entries.push(Entry::Host(h));
+    }
+    config.ensure_trailing_newline();
+    config.sections.push(folded);
 }
 
 impl Merger<'_> {
@@ -358,6 +487,43 @@ impl Merger<'_> {
                 .find_host(&name)
                 .expect("owner is in the result");
             let earlier = self.result.host(loc);
+            let merged = names
+                .iter()
+                .chain(earlier.names().iter())
+                .find_map(|n| self.merged.get_key_value(n))
+                .map(|(k, t)| (k.clone(), t.clone()));
+            if let Some((key, text)) = merged {
+                self.used.insert(key);
+                let first_text = earlier.text();
+                let second_text = block.text();
+                let mut mblock = block_of(&text);
+                mblock.last_line_mut().ensure_terminated();
+                self.previews.push(PreviewConflict {
+                    name: name.clone(),
+                    first: owner.clone(),
+                    second: from.to_path_buf(),
+                    first_text,
+                    second_text,
+                    decision: Some(HostDecision::Replace),
+                    explicit: true,
+                    rule: None,
+                    reason: None,
+                    merged: Some(mblock.text()),
+                });
+                self.report.conflicts.push(Conflict {
+                    name: name.clone(),
+                    first: owner.clone(),
+                    second: from.to_path_buf(),
+                });
+                for old in self.result.host(loc).names() {
+                    self.owners.remove(&old);
+                }
+                for n in mblock.names() {
+                    self.owners.entry(n).or_insert_with(|| owner.clone());
+                }
+                *self.result.host_mut(loc) = mblock;
+                return;
+            }
             let explicit = names
                 .iter()
                 .chain(earlier.names().iter())
@@ -366,19 +532,74 @@ impl Merger<'_> {
             if let Some((key, _)) = &explicit {
                 self.used.insert(key.clone());
             }
+            let first_text = earlier.text();
+            let item = match (self.policy, self.plan, &explicit) {
+                (OnConflict::Auto, Some(plan), None) => {
+                    plan.find(&name).map(|i| (i, &plan.items[i]))
+                }
+                _ => None,
+            };
+            let mut auto: Option<(Rule, String)> = None;
             let decision = explicit.as_ref().map(|(_, d)| *d).or(match self.policy {
                 OnConflict::Fail => None,
                 OnConflict::Keep => Some(HostDecision::Keep),
                 OnConflict::Replace => Some(HostDecision::Replace),
+                OnConflict::Auto => match item {
+                    Some((i, it)) if it.outcome == Outcome::Resolved => {
+                        auto = Some((it.rule, it.reason.clone()));
+                        if self.counted.insert(i) {
+                            self.report.resolved.push(AutoResolved {
+                                name: it.name.clone(),
+                                rule: it.rule,
+                                reason: it.reason.clone(),
+                            });
+                        }
+                        let result = block_of(it.result.as_deref().unwrap_or_default());
+                        let mut b = self.result.host(loc).clone();
+                        take_copy(&mut b, &result);
+                        let mut all = b.names();
+                        for n in result.names().into_iter().chain(names.iter().cloned()) {
+                            if !all.contains(&n) {
+                                all.push(n);
+                            }
+                        }
+                        if all != b.names() {
+                            b.set_names(&all);
+                        }
+                        for n in &all {
+                            self.owners
+                                .entry(n.clone())
+                                .or_insert_with(|| owner.clone());
+                        }
+                        *self.result.host_mut(loc) = b;
+                        Some(HostDecision::Keep)
+                    }
+                    Some((i, it)) => {
+                        auto = Some((it.rule, it.reason.clone()));
+                        if self.counted.insert(i) {
+                            self.report.need_you.push(NeedYou {
+                                name: name.clone(),
+                                first: owner.clone(),
+                                second: from.to_path_buf(),
+                                reason: it.reason.clone(),
+                            });
+                        }
+                        None
+                    }
+                    None => None,
+                },
             });
             self.previews.push(PreviewConflict {
                 name: name.clone(),
                 first: owner.clone(),
                 second: from.to_path_buf(),
-                first_text: earlier.text(),
+                first_text,
                 second_text: block.text(),
                 decision,
                 explicit: explicit.is_some(),
+                rule: auto.as_ref().map(|(r, _)| *r),
+                reason: auto.map(|(_, t)| t),
+                merged: None,
             });
             self.report.conflicts.push(Conflict {
                 name: name.clone(),
@@ -412,11 +633,17 @@ impl Merger<'_> {
 
     /// Folds the entries of one part of a later file into `part` of the
     /// result (`None` = preamble).
-    fn merge_part(&mut self, entries: Vec<Entry>, part: Option<usize>, from: &Path) {
+    fn merge_part(
+        &mut self,
+        entries: Vec<Entry>,
+        part: Option<usize>,
+        defaults_part: Option<usize>,
+        from: &Path,
+    ) {
         let mut lines: Vec<Line> = Vec::new();
         for entry in entries {
             match entry {
-                Entry::Host(h) if h.is_defaults() => self.merge_defaults(h, part, from),
+                Entry::Host(h) if h.is_defaults() => self.merge_defaults(h, defaults_part, from),
                 Entry::Host(h) => self.merge_host(h, part, from),
                 Entry::Match(mut m) => {
                     append_lines(&mut self.result, part, std::mem::take(&mut lines));
@@ -445,12 +672,21 @@ impl Merger<'_> {
         append_lines(&mut self.result, part, lines);
     }
 
-    fn merge_file(&mut self, input: CombineInput) {
+    fn merge_file(&mut self, input: CombineInput, into: Option<&str>) {
         let CombineInput { path, config } = input;
-        self.merge_part(config.preamble, None, &path);
+        if let Some(name) = into {
+            let idx = self.result.ensure_section(name);
+            self.merge_part(config.preamble, Some(idx), None, &path);
+            for section in config.sections {
+                let idx = self.result.ensure_section(name);
+                self.merge_part(section.entries, Some(idx), None, &path);
+            }
+            return;
+        }
+        self.merge_part(config.preamble, None, None, &path);
         for section in config.sections {
             let idx = self.result.ensure_section(section.name());
-            self.merge_part(section.entries, Some(idx), &path);
+            self.merge_part(section.entries, Some(idx), Some(idx), &path);
         }
     }
 }
@@ -481,7 +717,36 @@ pub fn combine_with(
     decisions: &HostDecisions,
     home: Option<&Path>,
 ) -> Result<(Config, CombineReport)> {
-    let merged = merge(inputs, policy, decisions, home)?;
+    combine_planned(inputs, policy, decisions, home, None)
+}
+
+/// [`combine_with`] with an automatic plan for [`OnConflict::Auto`] (built
+/// unprobed from the inputs when `None`). A conflict the plan leaves for
+/// the user is [`Error::CombineNeedYou`].
+pub fn combine_planned(
+    inputs: Vec<CombineInput>,
+    policy: OnConflict,
+    decisions: &HostDecisions,
+    home: Option<&Path>,
+    plan: Option<&ResolvePlan>,
+) -> Result<(Config, CombineReport)> {
+    combine_shaped(inputs, policy, decisions, home, plan, &Shape::default())
+}
+
+fn combine_shaped(
+    inputs: Vec<CombineInput>,
+    policy: OnConflict,
+    decisions: &HostDecisions,
+    home: Option<&Path>,
+    plan: Option<&ResolvePlan>,
+    shape: &Shape,
+) -> Result<(Config, CombineReport)> {
+    let merged = merge(inputs, policy, decisions, home, plan, shape)?;
+    if policy == OnConflict::Auto && !merged.report.need_you.is_empty() {
+        let mut need = merged.report.need_you.clone();
+        need.sort_by(|a, b| a.name.cmp(&b.name));
+        return Err(Error::CombineNeedYou(need));
+    }
     let undecided: Vec<Conflict> = merged
         .previews
         .iter()
@@ -517,16 +782,55 @@ fn merge(
     policy: OnConflict,
     decisions: &HostDecisions,
     home: Option<&Path>,
+    plan: Option<&ResolvePlan>,
+    shape: &Shape,
 ) -> Result<Merged> {
     if inputs.len() < 2 {
         return Err(Error::Usage(
             "combine needs at least two files.".to_string(),
         ));
     }
+    let none = BTreeMap::new();
+    let merged_blocks = shape.merged.unwrap_or(&none);
+    for (host, text) in merged_blocks {
+        if decisions.contains_key(host) {
+            return Err(Error::Usage(format!("{host} is decided twice.")));
+        }
+        if block_of(text).names().is_empty() {
+            return Err(Error::Usage(format!(
+                "the merged block for {host} is not a Host block."
+            )));
+        }
+    }
+    let own;
+    let plan = match (policy, plan) {
+        (OnConflict::Auto, None) => {
+            own = auto_plan(&inputs, home);
+            Some(&own)
+        }
+        (OnConflict::Auto, Some(p)) => {
+            let mut fresh = auto_plan(&inputs, home);
+            p.carry(&mut fresh).map_err(Error::CombineStale)?;
+            own = fresh;
+            Some(&own)
+        }
+        _ => None,
+    };
     let includes = include_warnings(&inputs, home);
     let files = inputs.len();
     let mut inputs = inputs.into_iter();
-    let base = inputs.next().expect("two or more inputs");
+    let mut base = inputs.next().expect("two or more inputs");
+    let into = |i: usize| {
+        shape
+            .sections
+            .get(i)
+            .and_then(Option::as_deref)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+    };
+    if let Some(name) = into(0) {
+        fold_into_section(&mut base.config, name);
+    }
     let mut owners = HashMap::new();
     for h in base.config.hosts() {
         if !h.is_defaults() {
@@ -539,6 +843,8 @@ fn merge(
         result: base.config,
         policy,
         decisions,
+        plan,
+        counted: HashSet::new(),
         used: HashSet::new(),
         owners,
         report: CombineReport {
@@ -547,9 +853,10 @@ fn merge(
             ..CombineReport::default()
         },
         previews: Vec::new(),
+        merged: merged_blocks,
     };
-    for input in inputs {
-        merger.merge_file(input);
+    for (i, input) in inputs.enumerate() {
+        merger.merge_file(input, into(i + 1));
     }
     let Merger {
         mut result,
@@ -558,7 +865,11 @@ fn merge(
         previews,
         ..
     } = merger;
-    if let Some(unused) = decisions.keys().find(|k| !used.contains(*k)) {
+    if let Some(unused) = decisions
+        .keys()
+        .chain(merged_blocks.keys())
+        .find(|k| !used.contains(*k))
+    {
         return Err(Error::Usage(format!(
             "{unused} is not a conflict; --keep and --replace name a host two files define."
         )));
@@ -592,6 +903,14 @@ pub struct PreviewConflict {
     pub decision: Option<HostDecision>,
     /// True when a per-host decision made it.
     pub explicit: bool,
+    /// Under `--on-conflict auto`, the rule that decided it, or
+    /// [`Rule::NotProbed`] / [`Rule::NoneLogsIn`] when it needs you.
+    pub rule: Option<Rule>,
+    /// Under `--on-conflict auto`, the reason line.
+    pub reason: Option<String>,
+    /// The merged block that took the earlier block's place, when
+    /// [`CombineRequest::merged`] settled the conflict.
+    pub merged: Option<String>,
 }
 
 impl PreviewConflict {
@@ -734,9 +1053,39 @@ pub struct CombineRequest {
     /// Move each later input an `Include` still loads to
     /// `~/.ssh/retired/` after the write.
     pub retire: bool,
+    /// Input path (as in `inputs`) to the section every host of that
+    /// input joins. An input not named keeps its own sections.
+    pub sections: BTreeMap<PathBuf, String>,
+    /// Host name to a merged block: the text that takes the earlier
+    /// block's place, settling that conflict. Consulted before
+    /// `decisions`.
+    pub merged: BTreeMap<String, String>,
 }
 
 impl CombineRequest {
+    fn shape(&self) -> Result<Shape<'_>> {
+        let abs: Vec<PathBuf> = self.inputs.iter().map(|p| absolute_path(p)).collect();
+        let mut sections = vec![None; self.inputs.len()];
+        for (path, name) in &self.sections {
+            let at = self
+                .inputs
+                .iter()
+                .position(|p| p == path)
+                .or_else(|| abs.iter().position(|a| *a == absolute_path(path)))
+                .ok_or_else(|| {
+                    Error::Usage(format!(
+                        "{} is not one of the files; --file-section takes FILE=SECTION.",
+                        path.display()
+                    ))
+                })?;
+            sections[at] = Some(name.clone());
+        }
+        Ok(Shape {
+            sections,
+            merged: Some(&self.merged),
+        })
+    }
+
     /// The file the result is written to.
     pub fn output_path(&self) -> Option<&Path> {
         self.output
@@ -748,6 +1097,27 @@ impl CombineRequest {
     /// conflicts are listed, never an error; a decision naming no conflict
     /// is [`Error::Usage`].
     pub fn preview(&self, home: Option<&Path>) -> Result<CombinePreview> {
+        self.preview_with(home, None)
+    }
+
+    /// The automatic resolution plan of the inputs, unprobed, for
+    /// [`OnConflict::Auto`]: probe it with [`ResolvePlan::probe`], then
+    /// hand it to [`CombineRequest::preview_with`] and
+    /// [`CombineRequest::commit_with`].
+    pub fn resolve(&self, home: Option<&Path>) -> Result<ResolvePlan> {
+        let inputs: Vec<CombineInput> = load_inputs(&self.inputs)?
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        Ok(auto_plan(&inputs, home))
+    }
+
+    /// [`CombineRequest::preview`] with a probed automatic plan.
+    pub fn preview_with(
+        &self,
+        home: Option<&Path>,
+        plan: Option<&ResolvePlan>,
+    ) -> Result<CombinePreview> {
         if self.inputs.len() < 2 {
             return Err(Error::Usage(
                 "combine needs at least two files.".to_string(),
@@ -755,7 +1125,14 @@ impl CombineRequest {
         }
         let (inputs, fingerprints): (Vec<_>, Vec<_>) =
             load_inputs(&self.inputs)?.into_iter().unzip();
-        let merged = merge(inputs, self.policy, &self.decisions, home)?;
+        let merged = merge(
+            inputs,
+            self.policy,
+            &self.decisions,
+            home,
+            plan,
+            &self.shape()?,
+        )?;
         let retirable = retirable(&self.inputs, &merged.report, self.output_path());
         Ok(CombinePreview {
             text: merged.result.render(),
@@ -770,6 +1147,15 @@ impl CombineRequest {
     /// as [`combine_with`] does. Writes nothing (`--stdout`); `retire` is a
     /// usage error here.
     pub fn render(&self, home: Option<&Path>) -> Result<(String, CombineReport)> {
+        self.render_with(home, None)
+    }
+
+    /// [`CombineRequest::render`] with a probed automatic plan.
+    pub fn render_with(
+        &self,
+        home: Option<&Path>,
+        plan: Option<&ResolvePlan>,
+    ) -> Result<(String, CombineReport)> {
         if self.inputs.len() < 2 {
             return Err(Error::Usage(
                 "combine needs at least two files.".to_string(),
@@ -784,7 +1170,14 @@ impl CombineRequest {
             .into_iter()
             .map(|(i, _)| i)
             .collect();
-        let (result, report) = combine_with(inputs, self.policy, &self.decisions, home)?;
+        let (result, report) = combine_shaped(
+            inputs,
+            self.policy,
+            &self.decisions,
+            home,
+            plan,
+            &self.shape()?,
+        )?;
         Ok((result.render(), report))
     }
 
@@ -797,6 +1190,18 @@ impl CombineRequest {
         expected: Option<&[Fingerprint]>,
         options: WriteOptions,
         home: Option<&Path>,
+    ) -> Result<CombineOutcome> {
+        self.commit_with(expected, options, home, None)
+    }
+
+    /// [`CombineRequest::commit`] with a probed automatic plan. A plan
+    /// item whose blocks changed since is [`Error::CombineStale`].
+    pub fn commit_with(
+        &self,
+        expected: Option<&[Fingerprint]>,
+        options: WriteOptions,
+        home: Option<&Path>,
+        plan: Option<&ResolvePlan>,
     ) -> Result<CombineOutcome> {
         if self.inputs.len() < 2 {
             return Err(Error::Usage(
@@ -825,7 +1230,14 @@ impl CombineRequest {
             .output_path()
             .expect("two or more inputs")
             .to_path_buf();
-        let (result, report) = combine_with(inputs, self.policy, &self.decisions, home)?;
+        let (result, report) = combine_shaped(
+            inputs,
+            self.policy,
+            &self.decisions,
+            home,
+            plan,
+            &self.shape()?,
+        )?;
         let moves = if self.retire {
             let home =
                 home.ok_or_else(|| Error::Usage("no home directory to retire into.".to_string()))?;
@@ -891,10 +1303,9 @@ fn plan_retire(
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let to = retired_destination(home, &name, &taken);
-        let text = to.display().to_string();
         let loaded = patterns
             .iter()
-            .any(|p| resolve_include(p, Some(home)).is_some_and(|r| glob_match(&r, &text)));
+            .any(|p| resolve_include(p, Some(home)).is_some_and(|r| pattern_loads(&r, &to)));
         if loaded {
             return Err(Error::Usage(format!(
                 "{} is loaded by an Include; not retired.",

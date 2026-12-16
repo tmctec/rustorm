@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 rustorm-core = { workspace = true }
+rustorm-ui = { path = "../rustorm-ui" }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 serde = { workspace = true }

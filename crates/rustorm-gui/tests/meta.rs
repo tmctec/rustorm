@@ -62,7 +62,10 @@ fn mg_1_notes_group_and_summary() {
     assert_eq!(value(&h, "tags"), "prod, db");
     assert!(shown(&h, "Austin DC, rack 4"), "location in the summary");
     assert!(shown(&h, "prod"), "tag chip");
-    assert!(shown_contains(&h, "Primary build box"), "note in the summary");
+    assert!(
+        shown_contains(&h, "Primary build box"),
+        "note in the summary"
+    );
     let groups: Vec<usize> = ["Notes & location", "Connection"]
         .iter()
         .map(|g| {
@@ -93,7 +96,9 @@ fn mg_2_save_writes_metadata_lines() {
         ],
     );
     assert_eq!(f.read(), expected);
-    assert!(f.read().contains("# location: Dallas\n# tags: prod, db, edge\nHost lab\n"));
+    assert!(f
+        .read()
+        .contains("# location: Dallas\n# tags: prod, db, edge\nHost lab\n"));
     assert_eq!(std::fs::read_to_string(f.backup()).unwrap(), LAB);
 }
 
@@ -122,7 +127,9 @@ fn mg_4_add_setting_adds_metadata_to_a_plain_host() {
     click(&mut h, "Save settings");
     let expected = core(LAB, "other", &[SettingChange::set("location", "Oslo")]);
     assert_eq!(f.read(), expected);
-    assert!(f.read().ends_with("# location: Oslo\nHost other\n    HostName other.example.com\n"));
+    assert!(f
+        .read()
+        .ends_with("# location: Oslo\nHost other\n    HostName other.example.com\n"));
 }
 
 // mg-5: the filter above the table matches metadata text.

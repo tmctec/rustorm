@@ -15,11 +15,11 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::io::ConfigFile;
+use crate::io::{absolute_path, ConfigFile};
 use crate::model::{split_patterns, Config, Entry, Line};
 use crate::Error;
 
@@ -27,9 +27,46 @@ use crate::Error;
 /// character) and `[...]` (one character from a set or range, `!` or `^`
 /// negating it); everything else is literal.
 pub fn glob_match(pattern: &str, text: &str) -> bool {
+    #[cfg(windows)]
+    let (pattern, text) = (pattern.replace('\\', "/"), text.replace('\\', "/"));
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     glob_chars(&p, &t)
+}
+
+/// True when the absolute pattern `resolved` (see [`resolve_include`])
+/// would load `path`. Both sides are made absolute and runs of separators
+/// count as one, since a `HOME` such as `/tmp//x` (what `mktemp` gives when
+/// `TMPDIR` ends in `/`) doubles them in the pattern; on Windows `/` and `\\` are the same and case is ignored,
+/// as the file system reads them.
+pub(crate) fn pattern_loads(resolved: &str, path: &Path) -> bool {
+    glob_match(&comparable(Path::new(resolved)), &comparable(path))
+}
+
+fn comparable(path: &Path) -> String {
+    let text = absolute_path(path).display().to_string();
+    let text = if cfg!(windows) {
+        text.replace('\\', "/").to_lowercase()
+    } else {
+        text
+    };
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c == '/' && out.ends_with('/') {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `path` with the platform's separator throughout.
+fn native(path: &str) -> String {
+    if cfg!(windows) {
+        path.replace('/', "\\")
+    } else {
+        path.to_string()
+    }
 }
 
 fn glob_chars(p: &[char], t: &[char]) -> bool {
@@ -99,13 +136,19 @@ fn has_glob(s: &str) -> bool {
 /// `None` when the pattern needs the home directory and it is unknown.
 pub fn resolve_include(pattern: &str, home: Option<&Path>) -> Option<String> {
     let p = pattern.trim_matches('"');
-    if p.starts_with('/') {
-        return Some(p.to_string());
+    if Path::new(p).has_root() {
+        return Some(native(p));
     }
-    if let Some(rest) = p.strip_prefix("~/") {
-        return Some(home?.join(rest).display().to_string());
+    if let Some(rest) = p.strip_prefix("~/").or_else(|| {
+        if cfg!(windows) {
+            p.strip_prefix("~\\")
+        } else {
+            None
+        }
+    }) {
+        return Some(native(&home?.join(rest).display().to_string()));
     }
-    Some(home?.join(".ssh").join(p).display().to_string())
+    Some(native(&home?.join(".ssh").join(p).display().to_string()))
 }
 
 /// Every regular file an absolute pattern matches, in lexical order of
@@ -113,16 +156,29 @@ pub fn resolve_include(pattern: &str, home: Option<&Path>) -> Option<String> {
 /// directory listing; a leading `.` in a name must be matched literally.
 /// Directories and anything unreadable along the way are skipped.
 pub fn expand_pattern(resolved: &str) -> Vec<PathBuf> {
-    if !has_glob(resolved) {
-        let p = PathBuf::from(resolved);
-        return if p.is_file() { vec![p] } else { Vec::new() };
+    let path = Path::new(resolved);
+    if !path.components().any(|component| {
+        matches!(component, Component::Normal(name) if has_glob(&name.to_string_lossy()))
+    }) {
+        return if path.is_file() {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
     }
-    let mut candidates = vec![PathBuf::from("/")];
-    for comp in resolved.split('/').filter(|c| !c.is_empty()) {
+    let mut root = PathBuf::new();
+    let mut components = path.components().peekable();
+    while let Some(Component::Prefix(_) | Component::RootDir) = components.peek() {
+        root.push(components.next().unwrap().as_os_str());
+    }
+    let mut candidates = vec![root];
+    for component in components {
+        let name = component.as_os_str();
+        let comp = name.to_string_lossy();
         let mut next = Vec::new();
         for base in &candidates {
-            if !has_glob(comp) {
-                let p = base.join(comp);
+            if !has_glob(&comp) {
+                let p = base.join(name);
                 if p.exists() {
                     next.push(p);
                 }
@@ -136,8 +192,8 @@ pub fn expand_pattern(resolved: &str) -> Vec<PathBuf> {
                 if name.starts_with('.') && !comp.starts_with('.') {
                     continue;
                 }
-                if glob_match(comp, &name) {
-                    next.push(base.join(&name));
+                if glob_match(&comp, &name) {
+                    next.push(entry.path());
                 }
             }
         }
@@ -482,13 +538,37 @@ mod tests {
     #[test]
     fn include_patterns_resolve_like_ssh() {
         let h = Path::new("/h");
-        assert_eq!(resolve_include("/abs/x", Some(h)).unwrap(), "/abs/x");
-        assert_eq!(resolve_include("~/x/*", Some(h)).unwrap(), "/h/x/*");
+        assert_eq!(
+            resolve_include("/abs/x", Some(h)).unwrap(),
+            native("/abs/x")
+        );
+        assert_eq!(resolve_include("~/x/*", Some(h)).unwrap(), native("/h/x/*"));
         assert_eq!(
             resolve_include("config.d/*", Some(h)).unwrap(),
-            "/h/.ssh/config.d/*"
+            native("/h/.ssh/config.d/*")
         );
         assert_eq!(resolve_include("config.d/*", None), None);
+    }
+
+    // A pattern loads the joined path of a file under it, whatever
+    // separators the two were written with.
+    #[test]
+    fn pattern_loads_compares_paths_not_text() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".ssh").join("config.d");
+        for written in ["config.d/*", "~/.ssh/config.d/*", "~/.ssh//config.d/*"] {
+            let pattern = resolve_include(written, Some(home.path())).unwrap();
+            assert!(pattern_loads(&pattern, &dir.join("vps~")), "{written}");
+            assert!(!pattern_loads(&pattern, &dir.join("x").join("vps")));
+            assert!(!pattern_loads(&pattern, &home.path().join("vps")));
+        }
+        #[cfg(windows)]
+        {
+            let text = dir.join("vps").display().to_string();
+            assert!(pattern_loads(&text.to_uppercase(), &dir.join("vps")));
+            let pattern = text.replace('\\', "/").replace("vps", "*");
+            assert!(pattern_loads(&pattern, &dir.join("vps")));
+        }
     }
 
     #[test]

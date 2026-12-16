@@ -7,6 +7,7 @@
 mod cli;
 mod completion;
 mod out;
+mod rpc;
 mod run;
 
 use std::ffi::OsString;

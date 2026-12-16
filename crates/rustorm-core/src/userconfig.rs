@@ -67,7 +67,7 @@ impl UserConfig {
     /// `<OS config dir>/rustorm/config.toml`, or `None` when the OS has no
     /// config directory.
     pub fn default_path() -> Option<PathBuf> {
-        dirs::config_dir().map(|d| d.join("rustorm").join("config.toml"))
+        crate::io::config_dir().map(|d| d.join("rustorm").join("config.toml"))
     }
 
     /// Parses TOML text. `path` names the file in the error.

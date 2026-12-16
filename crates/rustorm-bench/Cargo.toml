@@ -1,0 +1,25 @@
+[package]
+name = "rustorm-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Fixture generator and runner for the rustorm-gui and rustorm-gpui benchmark"
+publish = false
+
+[dependencies]
+rustorm-core = { workspace = true }
+rustorm-ui = { path = "../rustorm-ui" }
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# MIT OR Apache-2.0: names a fixture in the results.
+sha2 = "0.10"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# MIT OR Apache-2.0: reads a finished run's CPU time and peak memory.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = { workspace = true }

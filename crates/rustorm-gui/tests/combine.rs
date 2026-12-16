@@ -47,8 +47,10 @@ impl Home {
         home
     }
 
+    /// `rel`, written with `/`, under the home directory with the
+    /// platform's separator, as messages show it.
     fn path(&self, rel: &str) -> PathBuf {
-        self.dir.path().join(rel)
+        self.dir.path().join(rel).components().collect()
     }
 
     fn write(&self, rel: &str, text: &str) {
@@ -112,6 +114,7 @@ impl Home {
             policy: OnConflict::Fail,
             decisions: host_decisions(&s(keep), &s(replace)).unwrap(),
             retire,
+            ..Default::default()
         };
         let outcome = request
             .commit(None, WriteOptions::default(), Some(self.dir.path()))
@@ -154,6 +157,11 @@ impl Home {
         lines.extend(outcome.retired.iter().map(|r| r.message()));
         lines.join(" ")
     }
+}
+
+/// `text` with the platform's separator for each `/`.
+fn native(text: &str) -> String {
+    text.replace('/', std::path::MAIN_SEPARATOR_STR)
 }
 
 /// Clicks the last node labelled `label`, naming it when none is.
@@ -299,9 +307,11 @@ fn uicmb_3_gui_decisions_match_cli() {
         said.replace(&cli.dir.path().display().to_string(), "HOME")
     );
     assert!(
-        gui_said.contains(
-            "Warning: Include ~/.ssh/config.d/* in HOME/.ssh/config still loads HOME/.ssh/config.d/legacy. combined 2 files"
-        ),
+        gui_said.contains(&format!(
+            "Warning: Include ~/.ssh/config.d/* in {} still loads {}. combined 2 files",
+            native("HOME/.ssh/config"),
+            native("HOME/.ssh/config.d/legacy")
+        )),
         "the include warning precedes the summary: {gui_said}"
     );
     assert!(gui.read(".ssh/config").contains("old-vps.example.com"));
@@ -421,7 +431,7 @@ fn uicmb_7_gui_retire_moves_inputs_as_cli_retire_and_table_refreshes() {
         gui_said,
         said.replace(&cli.dir.path().display().to_string(), "HOME")
     );
-    assert!(gui_said.contains("retired to HOME/.ssh/retired/cypress."));
+    assert!(gui_said.contains(&native("retired to HOME/.ssh/retired/cypress.")));
     assert!(
         !gui_said.contains("Warning:"),
         "a retired input gets no include warning: {gui_said}"
@@ -526,9 +536,114 @@ fn gui_no_backup_combine_writes_no_backup() {
         policy: OnConflict::Fail,
         decisions: host_decisions(&["nas".to_string()], &["vps".to_string()]).unwrap(),
         retire: false,
+        ..Default::default()
     };
     request
         .commit(None, WriteOptions { no_backup: true }, Some(cli.dir.path()))
         .unwrap();
     assert_eq!(gui.snapshot(), cli.snapshot());
+}
+
+const VPS2: &str = "Host vps\n    HostName new.example.com\n    User admin\n    Port 2222\n";
+
+// TESTMASTER: id=uicmb-10 tier=? parallel=yes
+#[test]
+fn uicmb_10_gui_merges_a_conflict_chunk_by_chunk() {
+    let gui = Home::new();
+    let core = Home::new();
+    for h in [&gui, &core] {
+        h.write(".ssh/old/vps2", VPS2);
+    }
+    let mut h = gui.harness();
+    open(&mut h);
+    type_into(&mut h, "File to add", "~/.ssh/old/vps2");
+    click(&mut h, "Add");
+    // Two changes: HostName differs, and only the later block has Port.
+    assert!(shown(&h, "Use later for change 1 of vps"));
+    assert!(shown(&h, "Use both for change 2 of vps"));
+    click(&mut h, "Use later for change 1 of vps");
+    click(&mut h, "Use later for change 2 of vps");
+    let v = h.state().combine().unwrap();
+    assert_eq!(
+        v.decision("vps"),
+        Some(HostDecision::Replace),
+        "all later is Replace"
+    );
+    click(&mut h, "Use earlier for change 2 of vps");
+    let v = h.state().combine().unwrap();
+    assert_eq!(v.decision("vps"), None, "a mix is a merged block");
+    assert!(v.ready());
+    assert!(shown_contains(
+        &h,
+        "merged: 1 change from the earlier block, 1 from the later"
+    ));
+    let merged = "Host vps\n    HostName new.example.com\n    User admin\n";
+    assert!(
+        v.preview().unwrap().text.contains(merged),
+        "{}",
+        v.preview().unwrap().text
+    );
+    click(&mut h, "Write");
+    assert!(h.state().combine().is_none(), "written");
+    let mut req = CombineRequest {
+        inputs: vec![core.path(".ssh/config"), core.path(".ssh/old/vps2")],
+        ..Default::default()
+    };
+    req.merged.insert("vps".into(), merged.into());
+    req.commit(None, WriteOptions::default(), Some(core.dir.path()))
+        .unwrap();
+    assert_eq!(
+        gui.snapshot(),
+        core.snapshot(),
+        "files and backups match the core"
+    );
+    // Keep after a merge goes back to the whole earlier block.
+    let gui = Home::new();
+    gui.write(".ssh/old/vps2", VPS2);
+    let mut h = gui.harness();
+    open(&mut h);
+    type_into(&mut h, "File to add", "~/.ssh/old/vps2");
+    click(&mut h, "Add");
+    click(&mut h, "Use both for change 2 of vps");
+    click(&mut h, "Keep vps");
+    let v = h.state().combine().unwrap();
+    assert_eq!(v.decision("vps"), Some(HostDecision::Keep));
+    assert_eq!(
+        v.takes("vps"),
+        Some(vec![rustorm_ui::diff::Take::Earlier; 2])
+    );
+}
+
+// TESTMASTER: id=uicmb-11 tier=? parallel=yes
+#[test]
+fn uicmb_11_gui_section_field_puts_a_files_hosts_in_a_section() {
+    let gui = Home::new();
+    let cli = Home::new();
+    let mut h = gui.harness();
+    open(&mut h);
+    assert!(
+        disabled(&h, "Section for ~/.ssh/config.d/cypress"),
+        "not chosen yet"
+    );
+    click(&mut h, "Merge ~/.ssh/config.d/cypress");
+    type_into(&mut h, "Section for ~/.ssh/config.d/cypress", "cy");
+    let v = h.state().combine().unwrap();
+    let text = &v.preview().unwrap().text;
+    assert!(text.contains("section: cy"), "{text}");
+    assert!(text.contains("section: other"), "{text}");
+    click(&mut h, "Write");
+    assert!(h.state().combine().is_none(), "written");
+    let mut req = CombineRequest {
+        inputs: vec![cli.path(".ssh/config"), cli.path(".ssh/config.d/cypress")],
+        ..Default::default()
+    };
+    req.sections
+        .insert(cli.path(".ssh/config.d/cypress"), "cy".into());
+    req.commit(None, WriteOptions::default(), Some(cli.dir.path()))
+        .unwrap();
+    assert_eq!(
+        gui.snapshot(),
+        cli.snapshot(),
+        "files and backups match the core"
+    );
 }

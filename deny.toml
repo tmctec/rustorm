@@ -35,6 +35,14 @@ unused-allowed-license = "allow"
 crate = "epaint_default_fonts"
 allow = ["Ubuntu-font-1.0"]
 
+# libfuzzer-sys is "(MIT OR Apache-2.0) AND NCSA": NCSA covers the bundled
+# LLVM libFuzzer source and is a permissive BSD-style licence, not copyleft.
+# rav1e (image -> ravif, under gpui) depends on it only under cfg(fuzzing), so
+# no rustorm build compiles or links it. The exception names only that crate.
+[[licenses.exceptions]]
+crate = "libfuzzer-sys"
+allow = ["NCSA"]
+
 [advisories]
 ignore = []
 

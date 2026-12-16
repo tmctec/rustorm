@@ -1,4 +1,5 @@
 target/
+/build/
 *~
 .claude/iterate/research/
 .claude/scheduled_tasks.lock

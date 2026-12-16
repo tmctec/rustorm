@@ -233,6 +233,12 @@ pub enum Cmd {
         #[command(flatten)]
         read: ReadArgs,
     },
+    /// Open a host in the terminal editor (rustorm-tui)
+    Editor {
+        /// An existing host name or alias
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
     /// Print the whole config file as parsed
     #[command(visible_alias = "cat")]
     Dump,
@@ -283,8 +289,8 @@ pub enum Cmd {
         /// Write the result here instead of the first FILE
         #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
-        /// What to do with a name two files define: fail, keep or replace
-        #[arg(long, value_name = "POLICY", default_value = "fail")]
+        /// What to do with a name two files define: auto, fail, keep or replace
+        #[arg(long, value_name = "POLICY", default_value = "auto")]
         on_conflict: String,
         /// Keep the earlier block of the conflict HOST (repeatable)
         #[arg(long, value_name = "HOST")]
@@ -295,9 +301,18 @@ pub enum Cmd {
         /// After the write, move each later input an Include still loads to ~/.ssh/retired/
         #[arg(long)]
         retire: bool,
+        /// Put every host of FILE in SECTION (repeatable)
+        #[arg(long, value_name = "FILE=SECTION")]
+        file_section: Vec<String>,
         /// Print the result instead of writing a file
         #[arg(long)]
         stdout: bool,
+        /// Resolve without logging in to any host
+        #[arg(long)]
+        no_probe: bool,
+        /// The bound on each login probe, in seconds
+        #[arg(long, value_name = "SECS", default_value_t = 5)]
+        timeout: u64,
     },
     /// Rename a section, or merge it into another
     RenameSection {
@@ -349,6 +364,18 @@ pub enum Cmd {
         /// Move each named FILE to ~/.ssh/retired/ once fully resolved
         #[arg(long)]
         retire: bool,
+        /// Write every automatic resolution, after backups
+        #[arg(long)]
+        apply: bool,
+        /// Ask about each host that needs you, on a terminal
+        #[arg(long)]
+        review: bool,
+        /// Resolve without logging in to any host
+        #[arg(long)]
+        no_probe: bool,
+        /// The bound on each login probe, in seconds
+        #[arg(long, value_name = "SECS", default_value_t = 5)]
+        timeout: u64,
     },
     /// Find duplicate hosts, probe which definitions work, and apply the working one
     #[command(visible_alias = "dedupe")]
@@ -372,6 +399,8 @@ pub enum Cmd {
         #[arg(long, value_name = "HOST")]
         fold: Vec<String>,
     },
+    /// Serve the rustorm-core operations as JSON lines on stdin and stdout
+    Rpc,
     /// Print a shell completion script
     Completion {
         /// Shell
@@ -396,6 +425,7 @@ impl Cmd {
             Cmd::DeleteAll { .. } => "delete-all",
             Cmd::List { .. } => "list",
             Cmd::Show { .. } => "show",
+            Cmd::Editor { .. } => "editor",
             Cmd::Dump => "dump",
             Cmd::Search { .. } => "search",
             Cmd::Alias { .. } => "alias",
@@ -409,6 +439,7 @@ impl Cmd {
             Cmd::Includes => "includes",
             Cmd::Reconcile { .. } => "reconcile",
             Cmd::Cleanup { .. } => "cleanup",
+            Cmd::Rpc => "rpc",
             Cmd::Completion { .. } => "completion",
             Cmd::Version => "version",
         }

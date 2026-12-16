@@ -1,334 +1,28 @@
-//! The Conflicts dialog: every host defined in two workspace files, paired
-//! live and copy by the core's reconcile report, decided one pair at a time
-//! (docs/cli.md, reconcile).
-
-use std::path::PathBuf;
+//! The Conflicts dialog: every host defined in two workspace files. The
+//! automatic panel on top shows the core's resolution plan (D39–D41): how
+//! many hosts resolve automatically, the reason for each, one Apply for
+//! all of them, and the hosts that need you, each with a choice of side.
+//! Below it, each pair of the reconcile report, live and copy, can be
+//! decided by hand (docs/cli.md, reconcile).
 
 use egui::{Button, Color32, Label, RichText, Ui};
-use rustorm_core::{
-    canonical_key, is_meta_key, parse_meta_line, Decision, KeyPick, Pair, PairKind, Pick,
-    ReconcileReport, Workspace,
-};
+use rustorm_core::{Outcome, Pair, PairKind, Pick};
+use rustorm_ui::app::ConflictAction as Action;
+use rustorm_ui::conflicts::{differs, ConflictsView, RetireView};
 
 use super::{set_label, App};
-use crate::ops::{Op, PairDecision};
+use crate::auto::AutoPlan;
 
 const DIALOG_W: f32 = 900.0;
 const SIDE_W: f32 = 440.0;
 const ROW_H: f32 = 20.0;
 
-/// The open Conflicts dialog.
-#[derive(Debug, Clone)]
-pub struct ConflictsView {
-    report: ReconcileReport,
-    /// Index into `report.items`.
-    selected: Option<usize>,
-    /// Pairs decided without a write this session (kept live, keys that
-    /// kept a difference, orphans left out), as (name, copy file).
-    kept: Vec<(String, PathBuf)>,
-    /// The per-key chooser, one pick per key of the selected pair.
-    picks: Vec<Pick>,
-    retire: Option<RetireView>,
-    error: Option<String>,
-}
-
-/// The Retire confirmation inside the Conflicts dialog.
-#[derive(Debug, Clone)]
-pub struct RetireView {
-    /// The file, absolute.
-    pub file: PathBuf,
-    /// The file as messages print it (`~/...`).
-    pub label: String,
-    /// True once a retire was refused; `blockers` and `orphans` are then
-    /// kept current.
-    pub refused: bool,
-    /// What blocks it: `lab-1 (conflict)`, `printer (orphan)`, ...
-    pub blockers: Vec<String>,
-    /// The file's undecided orphans, each offered Add and Leave out.
-    pub orphans: Vec<Pair>,
-}
-
-impl ConflictsView {
-    fn new(report: ReconcileReport) -> ConflictsView {
-        let mut view = ConflictsView {
-            report,
-            selected: None,
-            kept: Vec::new(),
-            picks: Vec::new(),
-            retire: None,
-            error: None,
-        };
-        view.select(view.order().first().copied());
-        view
-    }
-
-    /// The report the dialog shows.
-    pub fn report(&self) -> &ReconcileReport {
-        &self.report
-    }
-
-    /// True when `p` was kept live (or its orphan left out) this session.
-    pub fn is_kept(&self, p: &Pair) -> bool {
-        self.kept
-            .iter()
-            .any(|(n, c)| p.answers_to(n) && p.copy.file == *c)
-    }
-
-    /// The names decided without a write, which retire counts as decided.
-    pub fn decided(&self) -> Vec<String> {
-        self.kept.iter().map(|(n, _)| n.clone()).collect()
-    }
-
-    /// Item indices in list order: undecided conflicts, identical pairs,
-    /// then conflicts kept live.
-    pub fn order(&self) -> Vec<usize> {
-        let items = &self.report.items;
-        let open = |i: &usize| items[*i].kind == PairKind::Conflict && !self.is_kept(&items[*i]);
-        let all: Vec<usize> = (0..items.len()).collect();
-        let mut out: Vec<usize> = all.iter().copied().filter(open).collect();
-        out.extend(
-            all.iter()
-                .filter(|&&i| items[i].kind == PairKind::Identical),
-        );
-        out.extend(
-            all.iter()
-                .filter(|&&i| items[i].kind == PairKind::Conflict && self.is_kept(&items[i])),
-        );
-        out
-    }
-
-    /// The list's kind column for `p`: `conflict`, `conflict · labels
-    /// only` when only metadata differs, `identical`, or `kept live`.
-    pub fn kind_text(&self, p: &Pair) -> String {
-        match p.kind {
-            PairKind::Conflict if self.is_kept(p) => "kept live".to_string(),
-            PairKind::Conflict if p.keys.iter().all(|k| is_meta_key(&k.key)) => {
-                "conflict · labels only".to_string()
-            }
-            PairKind::Conflict => "conflict".to_string(),
-            PairKind::Identical => "identical".to_string(),
-            PairKind::Orphan => "orphan".to_string(),
-        }
-    }
-
-    /// The selected pair.
-    pub fn selected(&self) -> Option<&Pair> {
-        self.selected.map(|i| &self.report.items[i])
-    }
-
-    /// The lines of the selected pair highlighted as differing: (live,
-    /// copy).
-    pub fn marked_lines(&self) -> (Vec<String>, Vec<String>) {
-        let Some(p) = self.selected() else {
-            return (Vec::new(), Vec::new());
-        };
-        let marked = |text: &str| {
-            text.lines()
-                .filter(|l| differs(p, l))
-                .map(str::to_string)
-                .collect()
-        };
-        (
-            p.live.as_ref().map(|l| marked(&l.text)).unwrap_or_default(),
-            marked(&p.copy.text),
-        )
-    }
-
-    /// The per-key chooser's picks for the selected pair.
-    pub fn picks(&self) -> &[Pick] {
-        &self.picks
-    }
-
-    /// The Retire confirmation, when open.
-    pub fn retire(&self) -> Option<&RetireView> {
-        self.retire.as_ref()
-    }
-
-    /// The last refused decision's message.
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
-    pub(super) fn fail(&mut self, message: String) {
-        self.error = Some(message);
-    }
-
-    fn select(&mut self, i: Option<usize>) {
-        self.selected = i;
-        self.picks = vec![Pick::Live; self.selected().map_or(0, |p| p.keys.len())];
-    }
-
-    fn key_of(&self, i: usize) -> (String, PathBuf) {
-        let p = &self.report.items[i];
-        (p.name.clone(), p.copy.file.clone())
-    }
-
-    /// Takes a fresh report, keeping the selection on the same pair when it
-    /// is still undecided, else on the pair now at its place in the list.
-    fn update(&mut self, report: ReconcileReport) {
-        let before = self
-            .selected
-            .map(|i| (self.key_of(i), self.report.items[i].kind));
-        let at = self
-            .selected
-            .and_then(|s| self.order().iter().position(|&i| i == s))
-            .unwrap_or(0);
-        self.report = report;
-        let order = self.order();
-        let same = before.as_ref().and_then(|((n, c), kind)| {
-            order.iter().copied().find(|&i| {
-                let p = &self.report.items[i];
-                p.answers_to(n) && p.copy.file == *c && p.kind == *kind && !self.is_kept(p)
-            })
-        });
-        match same {
-            Some(i) if self.report.items[i].keys.len() == self.picks.len() => {
-                self.selected = Some(i);
-            }
-            Some(i) => self.select(Some(i)),
-            None => self.select(order.get(at.min(order.len().saturating_sub(1))).copied()),
-        }
-    }
-}
-
-/// True when `line` of one of `p`'s blocks sets a key whose values differ.
-fn differs(p: &Pair, line: &str) -> bool {
-    let t = line.trim();
-    let key = if t.starts_with('#') {
-        parse_meta_line(t).map(|(k, _)| k.name().to_string())
-    } else {
-        t.split(|c: char| c.is_whitespace() || c == '=')
-            .next()
-            .filter(|w| !w.is_empty() && !w.eq_ignore_ascii_case("host"))
-            .map(canonical_key)
-    };
-    key.is_some_and(|k| p.keys.iter().any(|d| d.key.eq_ignore_ascii_case(&k)))
-}
-
-fn decision(p: &Pair, decision: Decision) -> PairDecision {
-    PairDecision {
-        name: p.name.clone(),
-        copy: p.copy.file.clone(),
-        live_text: p.live.as_ref().map(|l| l.text.clone()),
-        copy_text: p.copy.text.clone(),
-        decision,
-    }
-}
-
-/// The undecided orphans of file `i`.
-fn orphans_in(ws: &Workspace, i: usize, view: &ConflictsView) -> Vec<Pair> {
-    ws.reconcile_report(Some(&[i]))
-        .items
-        .into_iter()
-        .filter(|p| p.kind == PairKind::Orphan && !view.is_kept(p))
-        .collect()
-}
-
-/// What a click in the dialog asks for, applied after drawing.
-enum Action {
-    Select(usize),
-    Pick(usize, Pick),
-    KeepLive,
-    TakeCopy,
-    ApplyKeys,
-    Skip,
-    DropIdentical,
-    AskRetire,
-    CancelRetire,
-    Retire,
-    AddOrphan(usize),
-    LeaveOut(usize),
-    Close,
-}
-
 impl App {
-    /// Pairs in the reconcile report: the count the sidebar's Conflicts…
-    /// button shows.
-    pub fn conflict_count(&self) -> usize {
-        self.conflict_total
-    }
-
-    /// The open Conflicts dialog.
-    pub fn conflicts(&self) -> Option<&ConflictsView> {
-        self.conflicts.as_ref()
-    }
-
-    /// Opens the Conflicts dialog, as the sidebar button does: not while
-    /// the editor holds unsaved text, nor when no host is duplicated.
-    pub fn open_conflicts(&mut self) {
-        if self.editor_dirty() {
-            return;
-        }
-        let report = self.ws.reconcile_report(None);
-        if !report.items.is_empty() {
-            self.conflicts = Some(ConflictsView::new(report));
-        }
-    }
-
-    /// Re-reports after a write or a refusal: the sidebar count, the
-    /// dialog's list and an open Retire's blockers. The dialog closes when
-    /// no pair remains.
-    pub(super) fn rereport(&mut self) {
-        let report = self.ws.reconcile_report(None);
-        self.conflict_total = report.items.len();
-        self.conflict_summary = report.summary();
-        if report.items.is_empty() {
-            self.conflicts = None;
-        }
-        let ws = &self.ws;
+    pub(super) fn conflicts_dialog(&mut self, ctx: &egui::Context) {
         let Some(view) = &mut self.conflicts else {
             return;
         };
-        view.update(report);
-        let Some(r) = &view.retire else {
-            return;
-        };
-        match (0..ws.files.len()).find(|&i| ws.abs(i) == r.file) {
-            None => view.retire = None,
-            Some(i) if r.refused => {
-                let blockers = ws.retire_blockers(i, &view.decided());
-                let orphans = orphans_in(ws, i, view);
-                if let Some(r) = &mut view.retire {
-                    r.blockers = blockers;
-                    r.orphans = orphans;
-                }
-            }
-            Some(_) => {}
-        }
-    }
-
-    /// Runs one reconcile write; `keep` joins the pairs kept live when it
-    /// succeeds. A refusal (a pair changed since the report) re-reports.
-    fn decide(
-        &mut self,
-        decisions: Vec<PairDecision>,
-        scope: Option<PathBuf>,
-        keep: Vec<(String, PathBuf)>,
-    ) -> bool {
-        let Some(view) = &self.conflicts else {
-            return false;
-        };
-        let mut kept = view.kept.clone();
-        kept.extend(keep);
-        let ok = self.run(Op::Reconcile {
-            decisions,
-            scope,
-            kept: kept.clone(),
-        });
-        if let Some(view) = &mut self.conflicts {
-            if ok {
-                view.kept = kept;
-                view.error = None;
-            }
-        }
-        self.rereport();
-        ok
-    }
-
-    pub(super) fn conflicts_dialog(&mut self, ctx: &egui::Context) {
-        if self.conflicts.is_none() {
-            return;
-        }
+        view.auto_mut().poll();
         let modal = egui::Modal::new(egui::Id::new("conflicts"));
         let mut action = None;
         let response = modal.show(ctx, |ui| {
@@ -350,21 +44,20 @@ impl App {
         let weak = ui.visuals().weak_text_color();
         ui.set_width(DIALOG_W);
         ui.heading("Conflicts");
-        let kept = view
-            .report
-            .items
-            .iter()
-            .filter(|p| p.kind == PairKind::Conflict && view.is_kept(p))
-            .count();
-        let mut summary = view.report.summary();
-        if kept > 0 {
-            summary.push_str(&format!("; {kept} kept live"));
-        }
-        ui.label(summary);
-        if let Some(e) = &view.error {
+        ui.label(view.summary());
+        if let Some(e) = view.error() {
             ui.colored_label(ui.visuals().error_fg_color, format!("⚠ {e}"));
         }
         ui.add_space(4.0);
+        draw_auto(
+            ui,
+            view.auto(),
+            blocked,
+            self.automatic_probes(),
+            &mut action,
+        );
+        ui.separator();
+        ui.label(RichText::new("By pair").strong());
         let widths = [200.0, 250.0, 250.0, 170.0];
         ui.horizontal(|ui| {
             for (w, title) in widths.iter().zip(["Host", "Live", "Copy", "Kind"]) {
@@ -377,11 +70,11 @@ impl App {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for i in view.order() {
-                    let p = &view.report.items[i];
+                    let p = &view.report().items[i];
                     ui.horizontal(|ui| {
                         let resp = ui.add_sized(
                             [widths[0], ROW_H],
-                            Button::selectable(view.selected == Some(i), &p.name),
+                            Button::selectable(view.selected_index() == Some(i), &p.name),
                         );
                         set_label(ui, resp.id, &format!("{} in {}", p.name, p.copy.label));
                         if resp.clicked() {
@@ -391,7 +84,7 @@ impl App {
                         ui.add_sized([widths[1], ROW_H], Label::new(live).truncate());
                         ui.add_sized([widths[2], ROW_H], Label::new(&p.copy.label).truncate());
                         let kind = view.kind_text(p);
-                        let text = if p.kind == PairKind::Conflict && !view.is_kept(p) {
+                        let text = if view.is_open(p) {
                             RichText::new(kind).color(ui.visuals().warn_fg_color)
                         } else {
                             RichText::new(kind).color(weak)
@@ -405,17 +98,12 @@ impl App {
             self.draw_pair(ui, view, p, blocked, &mut action);
         }
         ui.separator();
-        match &view.retire {
+        match view.retire() {
             Some(r) => draw_retire(ui, r, blocked, &mut action),
             None => {
                 ui.horizontal(|ui| {
                     let selected = view.selected();
-                    let file_identical = selected.is_some_and(|s| {
-                        view.report
-                            .items
-                            .iter()
-                            .any(|p| p.kind == PairKind::Identical && p.copy.file == s.copy.file)
-                    });
+                    let file_identical = view.file_has_identical();
                     let hover = selected.map_or(String::new(), |s| {
                         format!("Remove every identical copy from {}", s.copy.label)
                     });
@@ -500,7 +188,7 @@ impl App {
         ui.add_space(4.0);
         if p.kind == PairKind::Conflict {
             ui.label(RichText::new("Per key").strong());
-            for (k, (diff, pick)) in p.keys.iter().zip(&view.picks).enumerate() {
+            for (k, (diff, pick)) in p.keys.iter().zip(view.picks()).enumerate() {
                 ui.horizontal(|ui| {
                     let values = |v: &[String]| {
                         if v.is_empty() {
@@ -570,122 +258,94 @@ impl App {
             }
         });
     }
+}
 
-    fn conflict_action(&mut self, action: Action) {
-        let Some(view) = &mut self.conflicts else {
-            return;
-        };
-        let pair = view.selected().cloned();
-        let one = |d: Decision| pair.as_ref().map(|p| vec![decision(p, d)]);
-        let key = pair.as_ref().map(|p| (p.name.clone(), p.copy.file.clone()));
-        match action {
-            Action::Select(i) => {
-                view.select(Some(i));
-                view.error = None;
-            }
-            Action::Pick(k, pick) => {
-                if let Some(p) = view.picks.get_mut(k) {
-                    *p = pick;
-                }
-            }
-            Action::Skip => {
-                let order = view.order();
-                let at = view
-                    .selected
-                    .and_then(|s| order.iter().position(|&i| i == s))
-                    .map_or(0, |a| (a + 1) % order.len());
-                view.select(order.get(at).copied());
-                view.error = None;
-            }
-            Action::KeepLive => {
-                if let (Some(d), Some(k)) = (one(Decision::KeepLive), key) {
-                    self.decide(d, None, vec![k]);
-                }
-            }
-            Action::TakeCopy => {
-                if let Some(d) = one(Decision::TakeCopy) {
-                    self.decide(d, None, Vec::new());
-                }
-            }
-            Action::ApplyKeys => {
-                let Some(p) = &pair else {
-                    return;
-                };
-                let picks: Vec<KeyPick> = p
-                    .keys
-                    .iter()
-                    .zip(&view.picks)
-                    .map(|(k, pick)| KeyPick {
-                        key: k.key.clone(),
-                        pick: *pick,
-                    })
-                    .collect();
-                let keep = if view.picks.contains(&Pick::Live) {
-                    key.into_iter().collect()
-                } else {
-                    Vec::new()
-                };
-                let d = vec![decision(p, Decision::Keys(picks))];
-                self.decide(d, None, keep);
-            }
-            Action::DropIdentical => {
-                let Some(p) = &pair else {
-                    return;
-                };
-                let d: Vec<PairDecision> = view
-                    .report
-                    .items
-                    .iter()
-                    .filter(|q| q.kind == PairKind::Identical && q.copy.file == p.copy.file)
-                    .map(|q| decision(q, Decision::DropIdentical))
-                    .collect();
-                self.decide(d, None, Vec::new());
-            }
-            Action::AskRetire => {
-                if let Some(p) = &pair {
-                    view.retire = Some(RetireView {
-                        file: p.copy.file.clone(),
-                        label: p.copy.label.clone(),
-                        refused: false,
-                        blockers: Vec::new(),
-                        orphans: Vec::new(),
-                    });
-                }
-            }
-            Action::CancelRetire => view.retire = None,
-            Action::Retire => {
-                let Some(r) = &mut view.retire else {
-                    return;
-                };
-                let file = r.file.clone();
-                let decided = view.decided();
-                if !self.run(Op::Retire { file, decided }) {
-                    if let Some(r) = self.conflicts.as_mut().and_then(|v| v.retire.as_mut()) {
-                        r.refused = true;
-                    }
-                }
-                self.rereport();
-            }
-            Action::AddOrphan(i) | Action::LeaveOut(i) => {
-                let add = matches!(action, Action::AddOrphan(_));
-                let Some(r) = &view.retire else {
-                    return;
-                };
-                let Some(o) = r.orphans.get(i).cloned() else {
-                    return;
-                };
-                let o = &o;
-                let scope = Some(r.file.clone());
-                if add {
-                    self.decide(vec![decision(o, Decision::Add)], scope, Vec::new());
-                } else {
-                    let keep = vec![(o.name.clone(), o.copy.file.clone())];
-                    self.decide(vec![decision(o, Decision::KeepLive)], scope, keep);
-                }
-            }
-            Action::Close => self.conflicts = None,
+/// The automatic panel: the plan's count, Probe and Apply, then one reason
+/// line per host. A host that needs you offers one Use button per side.
+fn draw_auto(
+    ui: &mut Ui,
+    auto: &AutoPlan,
+    blocked: bool,
+    automatic_ssh_probes: bool,
+    action: &mut Option<Action>,
+) {
+    let weak = ui.visuals().weak_text_color();
+    let plan = auto.plan();
+    let probing = auto.probing();
+    let resolved = auto.resolved().len();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Automatic").strong());
+        ui.label(auto.summary());
+        let unprobed = auto.unprobed();
+        if ui
+            .add_enabled(!probing && unprobed > 0, Button::new("Probe"))
+            .on_hover_text(
+                "Log in with ssh to each definition of the hosts whose values contradict",
+            )
+            .on_disabled_hover_text(if probing {
+                "Probes are running"
+            } else {
+                "No host needs a probe"
+            })
+            .clicked()
+        {
+            *action = Some(Action::Probe);
         }
+        if let Some((done, hosts)) = auto.progress() {
+            ui.label(
+                RichText::new(format!(
+                    "probing {hosts} host{}: {done} result{} so far",
+                    if hosts == 1 { "" } else { "s" },
+                    if done == 1 { "" } else { "s" }
+                ))
+                .color(weak),
+            );
+        }
+        let hint = if blocked {
+            "Save or discard the editor first"
+        } else if probing {
+            "Wait for the probes, or close"
+        } else {
+            "No host is resolved"
+        };
+        if ui
+            .add_enabled(
+                !blocked && !probing && resolved > 0,
+                Button::new(format!("Apply ({resolved})")),
+            )
+            .on_hover_text("Write every resolved host after a backup")
+            .on_disabled_hover_text(hint)
+            .clicked()
+        {
+            *action = Some(Action::ApplyAuto);
+        }
+    });
+    if let Some(enabled) = super::automatic_probe_controls(ui, automatic_ssh_probes, probing) {
+        *action = Some(Action::AutomaticProbe(enabled));
     }
+    egui::ScrollArea::vertical()
+        .id_salt("conflicts-auto")
+        .max_height(110.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (i, it) in plan.items.iter().enumerate() {
+                if it.outcome == Outcome::Resolved {
+                    ui.label(RichText::new(it.line()).color(weak));
+                    continue;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(it.line()).color(ui.visuals().warn_fg_color));
+                    for (s, side) in it.sides.iter().enumerate() {
+                        let word = format!("Use {}:{}", side.block.label, side.block.line);
+                        let resp = ui.add_enabled(!probing, Button::new(&word));
+                        set_label(ui, resp.id, &format!("{word} for {}", it.name));
+                        if resp.clicked() {
+                            *action = Some(Action::Choose(i, s));
+                        }
+                    }
+                });
+            }
+        });
 }
 
 /// The Retire confirmation; once refused, what blocks it, with Add and

@@ -26,8 +26,10 @@ impl Home {
         }
     }
 
+    /// `rel` under the home, with the platform's separators.
     fn path(&self, rel: &str) -> PathBuf {
-        self.dir.path().join(rel)
+        rel.split('/')
+            .fold(self.dir.path().to_path_buf(), |p, c| p.join(c))
     }
 
     fn write(&self, rel: &str, text: &str) {
@@ -274,6 +276,28 @@ fn cln_7_closed_port_is_refused() {
     assert_eq!(live.status_label(), "refused");
 }
 
+/// A refusal is reported as one even when `timeout` is the shortest the
+/// CLI takes, also for a name with several addresses.
+#[test]
+fn closed_port_is_refused_within_a_one_second_timeout() {
+    for name in ["127.0.0.1", "localhost"] {
+        let r = tcp_probe(name, closed_port(), Duration::from_secs(1));
+        assert_eq!(r.status, ProbeStatus::Refused, "{name}: {:?}", r.detail);
+    }
+}
+
+/// A port that answers works, also when the server hangs up at once.
+#[test]
+fn port_that_hangs_up_at_once_works() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    for _ in 0..300 {
+        let r = tcp_probe("127.0.0.1", port, Duration::from_secs(5));
+        assert_eq!(r.status, ProbeStatus::Works, "{:?}", r.detail);
+    }
+}
+
 // TESTMASTER: id=cln-8 tier=? parallel=no
 #[test]
 fn cln_8_invalid_name_is_dns_failure() {
@@ -369,10 +393,12 @@ fn cln_11_proxyjump_needs_auth_without_a_tcp_probe() {
     assert_eq!(f.recommendation.text, "probe with --auth to decide");
 }
 
-/// A stub ssh: logs its arguments and the temp config's mode and text,
-/// then exits 0 unless the config says `User admin`, where it prints a
-/// login failure and exits 255.
+/// A stub ssh: logs its arguments and the temp config's text (and, on
+/// Unix, its mode), then exits 0 unless the config says `User admin`, where
+/// it prints a login failure and exits 255.
+#[cfg(unix)]
 fn stub_ssh(h: &Home) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
     let log = h.path("ssh.log");
     let stub = h.path("bin/ssh");
     h.write(
@@ -382,12 +408,23 @@ fn stub_ssh(h: &Home) -> (PathBuf, PathBuf) {
             log.display()
         ),
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
     (stub, log)
+}
+
+/// The same stub as a batch file. Two probes run at once and `cmd` opens
+/// the log for itself alone, so a refused append is tried again.
+#[cfg(windows)]
+fn stub_ssh(h: &Home) -> (PathBuf, PathBuf) {
+    let log = h.path("ssh.log");
+    h.write(
+        "bin/ssh.cmd",
+        &format!(
+            "@echo off\r\n:log\r\n2>nul (>>\"{}\" (echo ARGS %~1 %~2 %~3 %~4 %~5 %~6 %~7 %~8& type \"%~2\")) || goto log\r\nfindstr /C:\"User admin\" \"%~2\" >nul || exit 0\r\n>&2 echo %~7: Permission denied (publickey).\r\nexit 255\r\n",
+            log.display()
+        ),
+    );
+    (h.path("bin/ssh.cmd"), log)
 }
 
 // TESTMASTER: id=cln-12 tier=? parallel=no
@@ -432,6 +469,8 @@ fn cln_12_auth_runs_batchmode_ssh_through_a_private_temp_config() {
         // The temp config is gone once the probe is done.
         assert!(!std::path::Path::new(words[2]).exists());
     }
+    // Windows has no file modes; the temp directory's ACL keeps it private.
+    #[cfg(unix)]
     assert_eq!(text.matches("-rw-------").count(), 2, "{text}");
     assert!(text.contains("User admin") && text.contains("User travis"));
     assert!(!text.contains("Include"));
@@ -511,16 +550,37 @@ fn cln_15_both_work_and_differ_stays_undecided_for_reconcile() {
         statuses(f),
         [Some(ProbeStatus::Works), Some(ProbeStatus::Works)]
     );
+    // TCP alone cannot tell which logs in: the set needs a login probe.
     assert_eq!(f.recommendation.action, None);
-    assert_eq!(
-        f.recommendation.text,
-        "both work and differ; decide with rustorm reconcile"
-    );
+    assert_eq!(f.recommendation.text, "need you: Port differs; not probed");
     assert!(r.applicable().is_empty());
     let mut ws = h.load();
     assert_eq!(ws.apply_cleanup(&r, &[0]).unwrap_err().exit_code(), 2);
     assert!(ws.modified().is_empty());
     assert_eq!(h.snapshot(), before);
+    // A login probe where both log in settles it by the tie-break (D40).
+    struct Both;
+    impl Prober for Both {
+        fn probe(&self, _: &ProbeTarget) -> ProbeResult {
+            ProbeResult {
+                status: ProbeStatus::Works,
+                detail: None,
+            }
+        }
+    }
+    r.probe_plan(&Both, Duration::from_secs(2), 4, None, &mut |_| {});
+    let f = &r.findings[0];
+    assert_eq!(f.recommendation.action, Some(Action::Resolve));
+    assert!(
+        f.recommendation.text.contains("2 log in; keeps"),
+        "{}",
+        f.recommendation.text
+    );
+    assert_eq!(r.applicable(), [0]);
+    let mut ws = h.load();
+    ws.apply_cleanup(&r, &[0]).unwrap();
+    ws.save(WriteOptions::default()).unwrap();
+    assert!(!h.read(".ssh/config.d/vps.bak").contains("Host vps"));
 }
 
 // TESTMASTER: id=cln-16 tier=? parallel=no
@@ -802,4 +862,36 @@ fn cln_probes_stream_each_result_and_stop_on_cancel() {
         n += 1
     });
     assert_eq!(n, 0);
+}
+
+/// A drop of an identical copy and an automatic resolution in one apply:
+/// the identical set's removal is not a change on disk, so the resolution
+/// still applies (docs/cli.md reconcile workspace, no probe).
+// TESTMASTER: id=auto-11 tier=? parallel=no
+#[test]
+fn auto_11_cleanup_apply_drops_identical_and_resolves_in_one_go() {
+    let h = Home::new();
+    h.write(
+        ".ssh/config",
+        "Include ~/.ssh/config.d/*\n\nHost github\n    HostName github.com\n    User git\n",
+    );
+    h.write(".ssh/config.d/cypress", "Host cypressPro\n    HostName 10.10.0.2\n    User travis\n\nHost cypressPro-ext\n    HostName cypress.example.com\n    User travis\n    Port 2222\n\n# location: Austin DC, rack 4\nHost lab-1\n    HostName 10.10.0.30\n    User travis\n");
+    h.write(".ssh/config.d/cypress.bak", "Host cypressPro\n    HostName 10.10.0.9\n    User travis\n\n# old box\nHost cypressPro-ext\n    hostname   cypress.example.com\n    User travis\n    Port 2222\n\nHost lab-1\n    HostName 10.10.0.30\n    User travis\n\nHost printer\n    HostName 192.168.1.20\n");
+    let (_, r) = h.report();
+    let actions: Vec<Option<Action>> = r.findings.iter().map(|f| f.recommendation.action).collect();
+    assert_eq!(
+        actions,
+        [None, Some(Action::DropIdentical), Some(Action::Resolve)]
+    );
+    let mut ws = h.load();
+    let change = ws.apply_cleanup(&r, &r.applicable()).unwrap();
+    ws.save(WriteOptions::default()).unwrap();
+    assert_eq!(change.messages.len(), 2, "{:?}", change.messages);
+    assert_eq!(
+        h.read(".ssh/config.d/cypress.bak"),
+        "Host cypressPro\n    HostName 10.10.0.9\n    User travis\n\nHost printer\n    HostName 192.168.1.20\n"
+    );
+    assert!(h
+        .read(".ssh/config.d/cypress")
+        .contains("# location: Austin DC, rack 4\nHost lab-1\n"));
 }

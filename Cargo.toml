@@ -2,9 +2,11 @@
 members = [
     "crates/rustorm-core",
     "crates/rustorm",
-    "crates/rustorm-tui",
     "crates/rustorm-gui",
+    "crates/rustorm-ui",
     "crates/rustorm-parity",
+    "crates/rustorm-gpui",
+    "crates/rustorm-bench",
 ]
 resolver = "2"
 
@@ -32,10 +34,6 @@ anyhow = "1.0"
 tempfile = "3.27"
 dirs = "7.0"
 proptest = "1.11"
-# tui-textarea 0.7 builds against ratatui 0.29 and crossterm 0.28; keep the three in step.
-ratatui = "0.29"
-crossterm = "0.28"
-tui-textarea = "0.7"
 egui = "0.36"
 eframe = "0.36"
 egui_extras = "0.36"
