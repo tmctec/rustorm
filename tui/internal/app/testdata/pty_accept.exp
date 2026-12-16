@@ -1,0 +1,76 @@
+#!/usr/bin/env expect -f
+# Drive rustorm-tui through real terminal input and check that it restores
+# the exact terminal mode after quitting.
+set timeout 8
+lassign $argv bin cfg mode
+proc want {token} {
+    expect {
+        -exact $token {}
+        eof { puts "\nFAIL: exit before $token"; exit 2 }
+        timeout { puts "\nFAIL: did not render $token"; exit 2 }
+    }
+}
+proc key {k} {
+    send -- $k
+    after 100
+}
+set start [clock milliseconds]
+# The comparison leaves out pendin: the macOS kernel sets it whenever a
+# terminal returns to line mode, whoever restores the modes.
+spawn /bin/sh -c {modes() { stty -a | sed 's/-*pendin//'; }; stty rows 40 cols 150; before=$(modes); "$1" --no-probe --config "$2"; code=$?; after=$(modes); if [ "$before" = "$after" ]; then restored=1; else restored=0; fi; printf '\nRESULT exit=%s terminal_restored=%s\n' "$code" "$restored"} sh $bin $cfg
+# The file list draws left of the host table, so it comes first.
+if {$mode eq "views"} { want "Files" }
+want "Hosts"
+if {$mode eq "flows"} {
+    key "M"
+    want "pick the base"
+    key "G"
+    key " "
+    key "\r"
+    want "undecided"
+    want "merged text"
+    key "k"
+    key "\033\[B"
+    key "r"
+    key "R"
+    want "Retire on"
+    key "\r"
+    # The status line opens with the first merge line; the retired file is
+    # past its right edge and the caller checks it on disk.
+    want "Compression yes added from /"
+    key "X"
+    want "Cleanup"
+    key "p"
+    want "Probing"
+    # Each probe is a connect to 127.0.0.1. A redraw sends only the cells
+    # that changed, so the finished status is not matched.
+    after 2000
+    key "A"
+    want "dropped"
+    key "\033"
+} elseif {$mode eq "views"} {
+    key "M"
+    want "pick the base"
+    key "\033"
+    key "X"
+    want "Cleanup"
+    key "\033"
+    key "\r"
+    want "Settings"
+    key "\033"
+    key "n"
+    want "New section"
+    key "\033"
+    key "C"
+    want "Duplicates"
+    key "\033"
+} else {
+    want "vps"
+    want "db"
+    want "web"
+    set drawn [expr {[clock milliseconds] - $start}]
+    if {$drawn > 2000} { puts "\nFAIL: frame took ${drawn}ms"; exit 1 }
+}
+key "q"
+want "RESULT exit=0 terminal_restored=1"
+expect eof

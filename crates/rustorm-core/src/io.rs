@@ -15,9 +15,37 @@ use crate::{Config, Error, Result};
 /// Environment variable that overrides the default config path.
 pub const CONFIG_ENV: &str = "RUSTORM_CONFIG";
 
+/// An absolute directory named by the environment variable `var`.
+#[cfg(windows)]
+fn env_dir(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// The home directory: `$HOME`, or `%USERPROFILE%` on Windows, else what
+/// the OS records for the user.
+pub fn home_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = env_dir("USERPROFILE") {
+        return Some(dir);
+    }
+    dirs::home_dir()
+}
+
+/// The directory that holds each program's configuration: `%AppData%` on
+/// Windows, else the OS's own place for it.
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(dir) = env_dir("APPDATA") {
+        return Some(dir);
+    }
+    dirs::config_dir()
+}
+
 /// `~/.ssh/config`, or `None` when the home directory is unknown.
 pub fn default_config_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".ssh").join("config"))
+    home_dir().map(|h| h.join(".ssh").join("config"))
 }
 
 /// The config path to use: `flag` when given, else `$RUSTORM_CONFIG`, else
@@ -230,6 +258,8 @@ pub fn write_text_with_backup(
     } else {
         dir
     };
+    // Windows canonicalizes to a `\\?\` path, which no message shows.
+    let shown = if cfg!(windows) { path } else { &target };
     create_dirs(&dir).map_err(|e| write_error(&dir, e))?;
     let existing = fs::metadata(&target).ok();
     if existing.is_some() && !options.no_backup {
@@ -239,15 +269,15 @@ pub fn write_text_with_backup(
     let mut tmp = tempfile::Builder::new()
         .prefix(".rustorm-")
         .tempfile_in(&dir)
-        .map_err(|e| write_error(&target, e))?;
+        .map_err(|e| write_error(shown, e))?;
     tmp.write_all(text.as_bytes())
-        .map_err(|e| write_error(&target, e))?;
+        .map_err(|e| write_error(shown, e))?;
     tmp.as_file()
         .sync_all()
-        .map_err(|e| write_error(&target, e))?;
-    set_mode(tmp.path(), mode).map_err(|e| write_error(&target, e))?;
+        .map_err(|e| write_error(shown, e))?;
+    set_mode(tmp.path(), mode).map_err(|e| write_error(shown, e))?;
     tmp.persist(&target)
-        .map_err(|e| write_error(&target, e.error))?;
+        .map_err(|e| write_error(shown, e.error))?;
     Ok(())
 }
 
@@ -274,13 +304,20 @@ pub fn absolute_path(path: &Path) -> PathBuf {
 /// assert_eq!(rustorm_core::display_path(Path::new("/etc/ssh/ssh_config"), Some(home)), "/etc/ssh/ssh_config");
 /// ```
 pub fn display_path(path: &Path, home: Option<&Path>) -> String {
-    let abs = absolute_path(path);
+    let abs = if path.has_root() {
+        path.to_path_buf()
+    } else {
+        absolute_path(path)
+    };
     if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
         if let Ok(rest) = abs.strip_prefix(home) {
             return if rest.as_os_str().is_empty() {
                 "~".to_string()
             } else {
-                format!("~/{}", rest.display())
+                let rest = rest.to_string_lossy();
+                #[cfg(windows)]
+                let rest = rest.replace('\\', "/");
+                format!("~/{rest}")
             };
         }
     }

@@ -3,13 +3,15 @@
 `rustorm-tui` is a full-screen terminal view over the same config file `rustorm` edits. It lists, adds, edits, clones, moves and deletes hosts, edits every keyword a host sets in a settings form, creates and renames sections, and embeds a raw editor for the file with ssh_config highlighting. Every change goes through `rustorm-core`, so the file changes exactly as the matching `rustorm` command would change it, backup included (D2).
 
 ```
-rustorm-tui [-c, --config <FILE>] [--no-backup]
+rustorm-tui [-c, --config <FILE>] [--no-backup] [--no-probe] [--edit <HOST>]
 ```
 
 | Option | Effect |
 |---|---|
 | `-c, --config <FILE>` | Operate on `FILE`. Without it: `$RUSTORM_CONFIG`, else `~/.ssh/config`. |
 | `--no-backup` | Do not write `<config>~` before a change. |
+| `--no-probe` | Start with probing on open off (see Probing on open). |
+| `--edit <HOST>` | Open with `HOST` (its primary name) selected and the editor focused on its `Host` line. An unknown `HOST` prints `error: HOST does not exist.` and exits 1. `rustorm editor NAME` runs this (D42). |
 | `-h, --help` / `-V, --version` | Print help or the version and exit 0. |
 
 An unknown option exits 2. Without a terminal on stdin and stdout it prints `error: rustorm-tui needs an interactive terminal. Use rustorm list or rustorm dump in scripts.` and exits 2. A missing config file shows an empty table and creates nothing until the first save. Raw mode and the alternate screen are left on every exit path, panics included, and `q` exits 0.
@@ -35,8 +37,8 @@ An unknown option exits 2. Without a terminal on stdin and stdout it prints `err
 | Region | Content |
 |---|---|
 | Section list | `All` then every section in file order with its host count; the last one is the catch-all. `Enter` on a section sets the section filter to it; `Enter` on `All` clears it. Absent on a file without sections. |
-| Host table | A ratatui `Table`, one row per host, `Host *` excluded. Columns: **section**, **host** (primary name), **user** (the host's own `User`), **hostname** (`HostName`), **port** (the host's own `Port`), **proxy** (`ProxyCommand`), **jump** (`ProxyJump`). A missing value shows `·`. The title reads `Hosts <shown>/<total>`. A file without hosts shows `no hosts in <path>. Press a to add one.` |
-| Editor pane | The whole file in a `tui-textarea`, highlighted by the core lexer. It follows the selected host, cursor on its `Host` line (see Editor). The title shows the path, `[modified]` when the buffer differs from the file, and the cursor line and column. |
+| Host table | One row per host, `Host *` excluded. Columns: **section**, **host** (primary name), **user** (the host's own `User`), **hostname** (`HostName`), **port** (the host's own `Port`), **proxy** (`ProxyCommand`), **jump** (`ProxyJump`). A missing value shows `·`. The title reads `Hosts <shown>/<total>`. A file without hosts shows `no hosts in <path>. Press a to add one.` |
+| Editor pane | The whole file, highlighted by the core lexer. It follows the selected host, cursor on its `Host` line (see Editor). The title shows the path, `[modified]` when the buffer differs from the file, and the cursor line and column. |
 | Status line | The selected host's resolved `name -> user@hostname:port`, the active filters (`filter: section~bob user~deploy`), and the last message. An error starts with `Error:`, a success with `✔`. |
 | Help bar | The keys valid in the focused pane. `?` opens the full key overlay. |
 
@@ -89,8 +91,10 @@ The focused pane has a double border and a bracketed title; the selected row is 
 | `Ctrl-T` | settings form | Switch between the filled view and every keyword. |
 | `Tab` | settings form, Add setting | Add the suggested keyword and move to its value. |
 | `y` / `n` | yes/no prompt | Answer; every key but `y` means no. |
-| `Space`, `b`, `t`, `o`, `Enter` | Combine files | Pick or unpick the file, make it the base, type a path to add, type the output, preview. |
+| `Space`, `b`, `t`, `s`, `o`, `Enter` | Combine files | Pick or unpick the file, make it the base, type a path to add, type the section its hosts join, type the output, preview. |
 | `k` / `r`, `R`, `PgUp` `PgDn`, `Enter` | Combine preview | Keep the earlier block or replace it with the later one, retire on or off, scroll the merged text, write. |
+| `Tab` / `Shift-Tab`, `←` / `→` / `b` | Combine preview | Next or previous change; take it from the earlier block, the later block or both. |
+| `P`, `S`, `T` | Conflicts, Combine, Cleanup | Probe by ssh login, stop the running probes, turn probing on open on or off (see Probing on open). |
 | `p` / `P`, `a`, `A`, `f` | Cleanup | Probe by TCP connect or by ssh login, apply the highlighted recommendation, apply every one but folds, fold. |
 | `Esc` | Combine, Cleanup | Back one step; from the Combine files or the Cleanup list, close. Nothing is written. |
 
@@ -170,7 +174,7 @@ Keywords rustorm does not know stay in the file and do not show in the form; edi
 
 ## Editor
 
-The editor is a `tui-textarea` holding the file's text. It never soft-wraps; long lines, such as the 103-column banners, scroll horizontally with the cursor.
+The editor holds the file's text. It never soft-wraps; long lines, such as the 103-column banners, scroll horizontally with the cursor.
 
 **Follows the selection.** Moving the table selection to another host shows that host in the editor, its `Host` line at the top of the pane with the cursor on it, while focus stays on the table. Near the end of the file the rest of the pane stays empty so the `Host` line can still sit at the top. The line comes from the buffer, so unsaved edits that moved it are honored. The same happens after a sort, a filter or a write selects a different host. Moving the file-list highlight shows the highlighted file; returning to the table then puts the editor back on the selected host. The editor stays put while the selection does not change, so tabbing to the editor, moving the cursor and tabbing back keeps it where it was. An empty table leaves the editor alone.
 
@@ -212,7 +216,7 @@ On a workspace of several files (see `cli.md`, Included files) the TUI shows eve
 - **Forms.** Add, edit, settings, clone, move and delete write to the file the CLI would pick (see `cli.md`, Included files): a host edit to the file holding the host, a section to the file holding it, a new host without a section to the root. The status message names the file, as the CLI does. A section name held by two files refuses the form with `Error: section lab exists in ~/.ssh/config.d/cypress and ~/.ssh/config.d/gke. Edit the file you mean in the editor (F).` The forms refuse to run while any buffer has unsaved edits.
 - **Quit.** `q` or `Ctrl-C` with unsaved edits in several files asks once, listing them: `Unsaved changes in ~/.ssh/config.d/cypress, ~/.ssh/config.d/ranch. [s]ave all / [d]iscard all / [c]ancel`. `s` saves every listed file and quits, unless a save is refused, which leaves the TUI open on that file. With one dirty file the prompt is the single-file one.
 - **Combine and Cleanup.** `M` and `X` work on a workspace of one file or several. The Combine file list holds every loaded file in load order; Cleanup finds same-name pairs only across files, and dead blocks and same-target names within any file. On a workspace of several files the `?` overlay lists `M` and `X` beside `C`.
-- **Conflicts.** `C` in the table opens the Conflicts view over the panes (see `cli.md`, reconcile): one row per host defined in two files, its live file (the one ssh reads first), its copy file and its kind — `conflict`, `conflict, labels only` (only a note, location, tag or other label differs), `identical`, or `orphan` — conflicts first. `↑` `↓`, `g` `G` and `Home` `End` move; `Enter` shows the pair side by side, live left and copy right, the lines that differ in bold, then `differs in: HostName: 10.0.0.1 | 10.0.0.9`. `l` keeps the live definition (on an orphan, leaves it out), `c` takes the copy into the live file, `k` goes key by key (`l` or `c` per differing key, `Backspace` undoes a pick, the last pick writes), `a` adds an orphan to the root, `s` skips to the next row. `D` drops every identical copy in the highlighted row's copy file. `R` retires that copy file to `~/.ssh/retired/` after `[y/N]`; while a host in it is undecided it is refused at once, naming them. Every decision writes through the same engine as `rustorm reconcile`, with a backup, and the list and table refresh; a pair whose file changed on disk since the list was read is refused and the list is read again. `Esc` goes back from the pair or key view to the list, and from the list to the table. A kept-live row reads `kept live` until the copy file is retired.
+- **Conflicts.** `C` in the table opens the Conflicts view over the panes (see `cli.md`, reconcile): one row per host defined in two files, its live file (the one ssh reads first), its copy file and its kind — `conflict`, `conflict, labels only` (only a note, location, tag or other label differs), `identical`, or `orphan`. The top reads `2 resolved automatically, 1 need you.` with one reason per resolved host; the pairs that need you come first, then the resolved ones under their own heading. `A` applies every automatic resolution in one write, and `B` lists only the pairs that need you. `↑` `↓`, `g` `G` and `Home` `End` move; `Enter` shows the pair side by side, live left and copy right, the lines that differ in bold, then `differs in: HostName: 10.0.0.1 | 10.0.0.9`. `l` keeps the live definition (on an orphan, leaves it out), `c` takes the copy into the live file, `k` goes key by key (`l` or `c` per differing key, `Backspace` undoes a pick, the last pick writes), `a` adds an orphan to the root, `s` skips to the next row. `D` drops every identical copy in the highlighted row's copy file. `R` retires that copy file to `~/.ssh/retired/` after `[y/N]`; while a host in it is undecided it is refused at once, naming them. Every decision writes through the same engine as `rustorm reconcile`, with a backup, and the list and table refresh; a pair whose file changed on disk since the list was read is refused and the list is read again. `Esc` goes back from the pair or key view to the list, and from the list to the table. A kept-live row reads `kept live` until the copy file is retired.
 
 ## Combine
 
@@ -229,15 +233,19 @@ On a workspace of several files (see `cli.md`, Included files) the TUI shows eve
   output    ~/.ssh/config (the base)
 ```
 
-`↑` `↓`, `g` `G` and `Home` `End` move. `Space` picks the highlighted file as the next input, or unpicks it; `b` makes it the base. `t` opens `Add file:` for a path outside the workspace (`~/` is the home); `Enter` adds and picks it, and a path that is not a file reads `Error: ~/old/none is not a file. Type the path of a config file.` `o` opens `Output (empty: the base):`; an empty output writes the base. `Enter` previews; with fewer than two files picked: `Error: Pick a base and at least one more file. Space picks the highlighted file.`
+`↑` `↓`, `g` `G` and `Home` `End` move. `Space` picks the highlighted file as the next input, or unpicks it; `b` makes it the base. `t` opens `Add file:` for a path outside the workspace (`~/` is the home); `Enter` adds and picks it, and a path that is not a file reads `Error: ~/old/none is not a file. Type the path of a config file.` `s` types the section every host of the highlighted picked file joins, as `--file-section` does; an empty name keeps the file's own sections. `o` opens `Output (empty: the base):`; an empty output writes the base. `Enter` previews; with fewer than two files picked: `Error: Pick a base and at least one more file. Space picks the highlighted file.`
 
-**Preview.** The second step reads the files and shows the merge without writing anything. Its title reads `Combine  preview into ~/.ssh/config  2 conflicts, 1 undecided`. The top lists each `Host *` key added or skipped (`Host *: Compression yes added from ~/.ssh/config.d/legacy.`, `Host *: ServerAliveInterval 60 from ~/.ssh/config.d/legacy skipped, keeping 30.`), each `Include` that still loads an input (`Warning: Include ~/.ssh/config.d/* in ~/.ssh/config still loads ~/.ssh/config.d/legacy.`), `retire: off` or `retire: on; moves ~/.ssh/config.d/legacy`, then one row per conflict: its name, its decision (`keep`, `replace` or `undecided`, the last in the error style), and the earlier and later file. Under them the highlighted conflict's two blocks stand side by side, earlier left and later right, the lines the other lacks in bold and the side to be written marked `✔ written`. The merged text fills the rest, scrolled with `PgUp` `PgDn`.
+**Preview.** The second step reads the files and shows the merge without writing anything. Its title reads `Combine  preview into ~/.ssh/config  2 conflicts, 1 undecided`. The top lists each `Host *` key added or skipped (`Host *: Compression yes added from ~/.ssh/config.d/legacy.`, `Host *: ServerAliveInterval 60 from ~/.ssh/config.d/legacy skipped, keeping 30.`), each `Include` that still loads an input (`Warning: Include ~/.ssh/config.d/* in ~/.ssh/config still loads ~/.ssh/config.d/legacy.`), `retire: off` or `retire: on; moves ~/.ssh/config.d/legacy`, then one row per conflict: its name, its decision (`keep`, `replace`, `merged` or `undecided`, the last in the error style), and the earlier and later file. Under them the highlighted conflict's two blocks stand side by side, earlier left and later right, equal lines on one row and a line one block lacks opposite a gap. `>` marks the highlighted change, `+` a line that is written and `-` one that is dropped; the characters that differ are underlined, and a block written whole is marked `✔ written`. The merged text fills the rest, scrolled with `PgUp` `PgDn`.
 
-`↑` `↓`, `g` `G` and `Home` `End` move between conflicts. `k` keeps the earlier block (`--keep`), `r` puts the later block in its place (`--replace`); each decision previews again, so the merged text shows it. `R` turns retiring on or off (`--retire`): `Retire on: ~/.ssh/config.d/legacy moves to ~/.ssh/retired/ after the write.`, or `Retire on: no Include loads a later input, so none moves.`
+`↑` `↓`, `g` `G` and `Home` `End` move between conflicts. `k` keeps the earlier block (`--keep`), `r` puts the later block in its place (`--replace`); each decision previews again, so the merged text shows it. A conflict also takes each change on its own: `Tab` and `Shift-Tab` move between changes, and `←`, `→` and `b` take the highlighted one from the earlier block, the later block or both. Changes not yet taken come from the earlier block, and the status reads `box: merged: 1 change from the earlier block, 1 from the later.` `R` turns retiring on or off (`--retire`): `Retire on: ~/.ssh/config.d/legacy moves to ~/.ssh/retired/ after the write.`, or `Retire on: no Include loads a later input, so none moves.`
 
 **Write.** `Enter` writes once every conflict is decided; until then it is refused with `Error: 1 conflict is left undecided; nothing written. Press k to keep or r to replace each one.` An input that changed on disk since the preview is refused, `Error: /home/me/.ssh/config.d/legacy changed since the preview; the preview is read again. Check it, then press Enter.`, and the preview shows the new text. On success the view closes, the workspace is read again (a retired file leaves the file list), and the status line carries the CLI's lines: `✔ Host *: Compression yes added from /home/me/.ssh/config.d/legacy. combined 2 files into /home/me/.ssh/config: 4 hosts, 2 sections, 2 conflicts. /home/me/.ssh/config.d/legacy retired to /home/me/.ssh/retired/legacy.`
 
 **Cancel.** `Esc` in the preview returns to the files with the decisions kept; `Esc` in the files closes the view: `Combine cancelled; nothing written.` No file and no backup is written before `Enter` in the preview.
+
+## Probing on open
+
+Conflicts, the Combine preview and Cleanup log in by ssh when they open, only to the hosts whose values contradict, and the logins decide those hosts (`cli.md`, D39–D41). Probes run in the background: moving and scrolling work, and a key that decides or writes reads `Probes are running. Wait for them, or press Esc to abandon them.` `S` stops them and turns probing on open off; `T` turns it on or off. Both last until the TUI closes. `--no-probe` starts with it off. Nothing is written while probes run.
 
 ## Cleanup
 
@@ -266,6 +274,3 @@ Refusals: while probes run, `Error: Probes are running. Wait for them, or press 
 **No duplicates.** The view reads `no duplicates in 3 hosts.`, the help bar offers only `?` and `Esc`, and `a`, `A` and `f` answer `Nothing to apply; no duplicates in 3 hosts.`
 
 **Close.** `Esc` closes the view. While probes run it abandons them, `Probes abandoned; nothing written.`: no further probe starts, the running ones end within their bound, and their results are dropped.
-
-**Injected probes.** `App::set_prober` replaces the `p` probe and `App::set_auth_prober` the `P` probe, and `App::set_probe_timeout` sets the bound, so tests and `rustorm-parity` drive Cleanup with a deterministic prober. `App::tick` takes the results that landed into the view; the binary calls it between key events.
-

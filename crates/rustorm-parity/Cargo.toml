@@ -5,16 +5,17 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Test-only crate: drives the TUI and the GUI through the same operations and compares the files they write"
+description = "Test-only crate: drives the CLI, the TUI and both GUIs through the same operations and compares the files they write"
 
 [dependencies]
 
 [dev-dependencies]
 rustorm-core = { workspace = true }
-rustorm-tui = { path = "../rustorm-tui" }
 rustorm-gui = { path = "../rustorm-gui" }
-crossterm = { workspace = true }
-ratatui = { workspace = true }
+rustorm-gpui = { path = "../rustorm-gpui" }
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders", "test-support"] }
 egui = { workspace = true }
 egui_kittest = { workspace = true }
 tempfile = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

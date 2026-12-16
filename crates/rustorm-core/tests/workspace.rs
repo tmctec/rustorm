@@ -39,6 +39,11 @@ fn env() -> Env {
     }
 }
 
+/// `path` as a JSON string.
+fn json_path(path: &Path) -> String {
+    serde_json::to_string(path).unwrap()
+}
+
 fn s(v: &str) -> String {
     v.to_string()
 }
@@ -61,8 +66,10 @@ impl Home {
         home
     }
 
+    /// `rel` under the home, with the platform's separators.
     fn path(&self, rel: &str) -> PathBuf {
-        self.dir.path().join(rel)
+        rel.split('/')
+            .fold(self.dir.path().to_path_buf(), |p, c| p.join(c))
     }
 
     fn write(&self, rel: &str, text: &str) {
@@ -180,14 +187,14 @@ lab-1            -> travis@10.30.0.5:22
     assert_eq!(
         json,
         format!(
-            "{{\"name\":\"github\",\"file\":\"{}\",\"section\":null,\"aliases\":[],\"hostname\":\"github.com\",\"user\":\"git\",\"port\":22,\"options\":{{}},\"meta\":{{}}}}",
-            home.path(".ssh/config").display()
+            "{{\"name\":\"github\",\"file\":{},\"section\":null,\"aliases\":[],\"hostname\":\"github.com\",\"user\":\"git\",\"port\":22,\"options\":{{}},\"meta\":{{}}}}",
+            json_path(&home.path(".ssh/config"))
         )
     );
     let json = serde_json::to_string(&rows[3]).unwrap();
     assert!(json.starts_with(&format!(
-        "{{\"name\":\"db1\",\"file\":\"{}\",\"section\":\"data foundry\",",
-        home.path(".ssh/config.d/df-austin").display()
+        "{{\"name\":\"db1\",\"file\":{},\"section\":\"data foundry\",",
+        json_path(&home.path(".ssh/config.d/df-austin"))
     )));
 }
 
@@ -913,8 +920,8 @@ fn inc_24_sections_carry_their_file_in_load_order() {
     assert_eq!(
         serde_json::to_string(&rows[1]).unwrap(),
         format!(
-            "{{\"name\":\"data foundry\",\"file\":\"{}\",\"hosts\":2,\"catch_all\":true}}",
-            home.path(".ssh/config.d/df-austin").display()
+            "{{\"name\":\"data foundry\",\"file\":{},\"hosts\":2,\"catch_all\":true}}",
+            json_path(&home.path(".ssh/config.d/df-austin"))
         )
     );
     assert_eq!(

@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented here. Format follows [Keep a Changelog](https://keepachangelog.com).
 
+## [dugong] - 2026-12-15
+
+### Added
+- `reconcile`, `cleanup` and `combine` resolve duplicate hosts automatically (D39–D41, F-64): identical, metadata only, superset, then an ssh login to each definition and to merged candidates, with a tie-break. Each prints one reason line per host and lists only the hosts that need you. `reconcile --apply`, `--review`, `--no-probe` and `--timeout`.
+- `rustorm-gpui`: a second desktop app, drawn with gpui, with every surface of `rustorm-gui` (F-67).
+- `rustorm editor NAME` opens the terminal UI on that host's block; `rustorm-tui --edit HOST` (D42, F-65).
+- Combine shows each conflict side by side in the terminal UI and the desktop apps and takes each change from the earlier block, the later block or both. A Section field per file and `combine --file-section FILE=SECTION` send a file's hosts into one section (D43, F-66).
+- Conflicts, Combine and Cleanup in the terminal UI and the desktop apps log in to the hosts whose values contradict as they open, with a toggle and Stop.
+- `rustorm rpc` (D38): JSON lines on stdin and stdout over rustorm-core, with a version handshake.
+- `rustorm-bench` and its report, `crates/rustorm-bench/results/REPORT.md`: the two desktop apps measured on macOS at 100, 1,000 and 10,000 hosts. `make bench`, `bench-report`, `bench-check`, `bench-smoke`.
+- `make docs`, `docs-api`, `docs-serve`, `docs-run`, `docs-tutorial`; `docs-check` reports broken relative links.
+- Linux and Windows guests in `.iz` for the Rust and Go suites; `scripts/sshd-proof.sh` proves login resolution against a real sshd.
+
+### Changed
+- `rustorm-tui` is a Go app on tuiframework that drives rustorm through `rustorm rpc`, with every view and key. Building it needs Go 1.27.3 or later.
+- `combine` defaults to `--on-conflict auto`; `--on-conflict fail` lists every conflict and writes nothing.
+- `make all` builds every Rust target, the Go terminal UI and its tests, and checks for cargo and go first. Install targets cover `rustorm-gpui`.
+- Both desktop apps run one window state, `rustorm_ui::app`.
+- `make licenses` covers the Go modules.
+- docs: the user guide covers four programs and how duplicates resolve.
+
+### Fixed
+- A probe through a `ProxyJump` hop ends at its timeout instead of about 30 s later.
+- A host that accepts a connection and hangs up at once counts as working on Windows.
+- Windows: rustorm uses `%USERPROFILE%` and `%AppData%`, matches `Include` patterns whatever the separators or case, keeps its backups out of `Include` wildcards, reports a refused port as refused, accepts `~\` paths in Combine, and shows `~/` paths with forward slashes.
+- Tests that run side by side no longer lose `target/debug/rustorm` while cargo replaces it.
+
+### Removed
+- The ratatui terminal app and its ratatui, crossterm and tui-textarea dependencies.
+
 ## [coati] - 2026-11-12
 
 ### Added

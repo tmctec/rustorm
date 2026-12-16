@@ -5,8 +5,8 @@
 
 mod app;
 pub mod highlight;
-pub mod ops;
-pub mod rows;
+
+pub use rustorm_ui::{auto, completion, ops, rows};
 
 pub use app::{
     recommendation_text, App, CleanupView, CombineFile, CombineView, ConflictsView, Dialog, Form,

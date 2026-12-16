@@ -8,9 +8,10 @@ use rustorm_core::{
     host_decisions, missing, pair_up, parse_filter, parse_option, project, remaining_findings,
     render, resolve_config_path, selected, Action, AddSpec, Change, CleanupReport, CloneSpec,
     CombineReport, CombineRequest, CombineRetired, ConfigFile, Decision, EditSpec, Env, Error,
-    Format, HostSelector, IncludeMatch, IncludeStatus, KeyPick, ListRow, OnConflict, Pair,
-    PairKind, Pick, Prober, Projected, ReconcileReport, Result, SshProber, TcpProber, UserConfig,
-    Where, Workspace, WorkspaceRow, WriteOptions, DEFAULT_JOBS,
+    Format, HostSelector, IncludeMatch, IncludeStatus, KeyPick, ListRow, OnConflict, Outcome, Pair,
+    PairKind, Pick, Prober, Projected, ReconcileReport, ResolveItem, ResolvePlan, Result, Rule,
+    SshProber, Take, TcpProber, UserConfig, Where, Workspace, WorkspaceRow, WriteOptions,
+    DEFAULT_JOBS,
 };
 use serde::Serialize;
 
@@ -289,6 +290,7 @@ pub fn run(cli: &Cli, command: &Cmd, user: &UserConfig, color: bool) -> Result<i
         Cmd::DeleteAll { yes } => delete_all(&ctx, *yes),
         Cmd::List { long, names, read } => list(&ctx, *long, *names, read),
         Cmd::Show { names, read } => show(&ctx, names, read),
+        Cmd::Editor { name } => editor(&ctx, name),
         Cmd::Dump => dump(&ctx),
         Cmd::Search {
             fixed_strings,
@@ -306,7 +308,10 @@ pub fn run(cli: &Cli, command: &Cmd, user: &UserConfig, color: bool) -> Result<i
             keep,
             replace,
             retire,
+            file_section,
             stdout,
+            no_probe,
+            timeout,
         } => combine(
             &ctx,
             files,
@@ -316,7 +321,10 @@ pub fn run(cli: &Cli, command: &Cmd, user: &UserConfig, color: bool) -> Result<i
                 keep,
                 replace,
                 retire: *retire,
+                sections: file_section,
                 stdout: *stdout,
+                no_probe: *no_probe,
+                timeout: *timeout,
             },
         ),
         Cmd::RenameSection { old, new } => rename_section(&ctx, old, new),
@@ -333,6 +341,10 @@ pub fn run(cli: &Cli, command: &Cmd, user: &UserConfig, color: bool) -> Result<i
             all_copy,
             drop_identical,
             retire,
+            apply,
+            review,
+            no_probe,
+            timeout,
         } => reconcile(
             &ctx,
             files,
@@ -345,6 +357,10 @@ pub fn run(cli: &Cli, command: &Cmd, user: &UserConfig, color: bool) -> Result<i
                 all_copy: *all_copy,
                 drop_identical: *drop_identical,
                 retire: *retire,
+                apply: *apply,
+                review: *review,
+                no_probe: *no_probe,
+                timeout: *timeout,
             },
         ),
         Cmd::Cleanup {
@@ -365,6 +381,11 @@ pub fn run(cli: &Cli, command: &Cmd, user: &UserConfig, color: bool) -> Result<i
                 fold,
             },
         ),
+        Cmd::Rpc => Ok(crate::rpc::serve(
+            ctx.path.clone(),
+            ctx.write,
+            ctx.env.clone(),
+        )),
         Cmd::Completion { .. } | Cmd::Version => unreachable!("handled above"),
     }
 }
@@ -588,6 +609,66 @@ fn list(ctx: &Ctx, long: bool, names_only: bool, read: &ReadArgs) -> Result<i32>
     Ok(0)
 }
 
+/// `editor NAME`: checks that the host exists, then hands the terminal to
+/// `rustorm-tui --edit <primary name>` on the same config file.
+fn editor(ctx: &Ctx, name: &str) -> Result<i32> {
+    let ws = ctx.load_read()?;
+    let (shown, warnings) = ws.show(std::slice::from_ref(&name.to_string()))?;
+    for w in &warnings {
+        ctx.warn(w);
+    }
+    let host = &shown[0].name;
+    let Some(tui) = find_tui() else {
+        out::stderr(
+            "error: cannot find rustorm-tui beside rustorm or on PATH. Install it with make install-dev, or set RUSTORM_TUI to its path.\n",
+        );
+        return Ok(2);
+    };
+    let mut cmd = std::process::Command::new(&tui);
+    cmd.arg("--config").arg(&ctx.path).arg("--edit").arg(host);
+    if ctx.write.no_backup {
+        cmd.arg("--no-backup");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = cmd.exec();
+        out::stderr(&format!("error: cannot start {}: {err}\n", tui.display()));
+        Ok(2)
+    }
+    #[cfg(not(unix))]
+    {
+        match cmd.status() {
+            Ok(status) => Ok(status.code().unwrap_or(3)),
+            Err(err) => {
+                out::stderr(&format!("error: cannot start {}: {err}\n", tui.display()));
+                Ok(2)
+            }
+        }
+    }
+}
+
+/// The `rustorm-tui` binary: `$RUSTORM_TUI`, else the one beside this
+/// executable, else the first on `PATH`.
+fn find_tui() -> Option<std::path::PathBuf> {
+    if let Some(p) = std::env::var_os("RUSTORM_TUI").filter(|p| !p.is_empty()) {
+        return Some(p.into());
+    }
+    let exe = format!("rustorm-tui{}", std::env::consts::EXE_SUFFIX);
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|me| me.canonicalize().ok().or(Some(me)))
+        .and_then(|me| me.parent().map(|d| d.join(&exe)));
+    if let Some(b) = beside.filter(|b| b.is_file()) {
+        return Some(b);
+    }
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|d| d.join(&exe))
+            .find(|c| c.is_file())
+    })
+}
+
 fn show(ctx: &Ctx, names: &[String], read: &ReadArgs) -> Result<i32> {
     let opts = ReadOpts::parse(ctx, read)?;
     if names.is_empty() && opts.wheres.is_empty() && ctx.section.is_none() {
@@ -807,7 +888,51 @@ struct CombineFlags<'a> {
     keep: &'a [String],
     replace: &'a [String],
     retire: bool,
+    sections: &'a [String],
     stdout: bool,
+    no_probe: bool,
+    timeout: u64,
+}
+
+/// `--file-section FILE=SECTION` values as a map from input to section. The
+/// split is at the `=` whose left side names one of `files`, so a path
+/// or a section name may itself hold `=`.
+fn section_flags(
+    files: &[PathBuf],
+    values: &[String],
+) -> Result<std::collections::BTreeMap<PathBuf, String>> {
+    let abs: Vec<PathBuf> = files
+        .iter()
+        .map(|f| rustorm_core::absolute_path(f))
+        .collect();
+    let mut out = std::collections::BTreeMap::new();
+    for v in values {
+        let found = v.match_indices('=').find_map(|(i, _)| {
+            let path = PathBuf::from(&v[..i]);
+            let at = files.iter().position(|f| *f == path).or_else(|| {
+                abs.iter()
+                    .position(|a| *a == rustorm_core::absolute_path(&path))
+            })?;
+            Some((files[at].clone(), v[i + 1..].trim().to_string()))
+        });
+        let Some((file, name)) = found else {
+            return Err(Error::Usage(format!(
+                "--file-section {v}: use FILE=SECTION with FILE one of the files."
+            )));
+        };
+        if name.is_empty() {
+            return Err(Error::Usage(format!(
+                "--file-section {v}: the section name is empty."
+            )));
+        }
+        if out.insert(file.clone(), name).is_some() {
+            return Err(Error::Usage(format!(
+                "--file-section names {} twice.",
+                file.display()
+            )));
+        }
+    }
+    Ok(out)
 }
 
 fn combine(
@@ -827,6 +952,9 @@ fn combine(
             "--retire moves files after a write; drop --stdout.".to_string(),
         ));
     }
+    if flags.timeout == 0 {
+        return Err(Error::Usage("--timeout must be at least 1.".to_string()));
+    }
     let policy: OnConflict = on_conflict.parse()?;
     let request = CombineRequest {
         inputs: files.to_vec(),
@@ -834,13 +962,30 @@ fn combine(
         policy,
         decisions: host_decisions(flags.keep, flags.replace)?,
         retire: flags.retire,
+        sections: section_flags(files, flags.sections)?,
+        ..Default::default()
     };
     let home = ctx.env.home.as_deref();
+    let plan = if policy == OnConflict::Auto {
+        let mut plan = request.resolve(home)?;
+        // A host named by --keep or --replace is yours; never probe it.
+        for host in request.decisions.keys() {
+            if let Some(i) = plan.find(host) {
+                plan.decide(i, 0)?;
+            }
+        }
+        if !flags.no_probe {
+            probe_plan(&mut plan, flags.timeout);
+        }
+        Some(plan)
+    } else {
+        None
+    };
     let (text, report, destination, retired) = if flags.stdout {
-        let (text, report) = request.render(home)?;
+        let (text, report) = request.render_with(home, plan.as_ref())?;
         (text, report, None, Vec::new())
     } else {
-        let outcome = request.commit(None, ctx.write, home)?;
+        let outcome = request.commit_with(None, ctx.write, home, plan.as_ref())?;
         (
             outcome.text,
             outcome.report,
@@ -859,6 +1004,16 @@ fn combine(
     }
     if flags.stdout {
         out::stdout(&text);
+    }
+    for r in &report.resolved {
+        let line = format!("{}: {}.", r.name, r.reason);
+        if flags.stdout {
+            if !ctx.quiet {
+                out::stderr(&format!("{line}\n"));
+            }
+        } else {
+            ctx.say(&line);
+        }
     }
     for a in &report.added {
         ctx.say(&format!(
@@ -1099,12 +1254,23 @@ struct ReconcileFlags<'a> {
     all_copy: bool,
     drop_identical: bool,
     retire: bool,
+    apply: bool,
+    review: bool,
+    no_probe: bool,
+    timeout: u64,
 }
 
 impl ReconcileFlags<'_> {
-    /// True when a flag decides something (`--retire` included).
+    /// True when a flag decides something (`--retire`, `--apply` and
+    /// `--review` included).
     fn decides(&self) -> bool {
-        self.has_decision() || self.retire
+        self.has_decision() || self.retire || self.apply || self.review
+    }
+
+    /// True for the automatic plan (D39–D41): `--apply`, `--review`, or no
+    /// decision flag and no `--list`.
+    fn automatic(&self) -> bool {
+        self.apply || self.review || (!self.decides() && !self.list)
     }
 
     /// True when a host flag or a bulk flag is given.
@@ -1301,6 +1467,9 @@ fn reconcile(ctx: &Ctx, files: &[String], flags: &ReconcileFlags) -> Result<i32>
             "--all-live and --all-copy conflict.".to_string(),
         ));
     }
+    if flags.automatic() {
+        return reconcile_auto(ctx, files, flags);
+    }
     let mut ws = ctx.load_read()?;
     let scope = if files.is_empty() {
         None
@@ -1361,6 +1530,292 @@ fn reconcile(ctx: &Ctx, files: &[String], flags: &ReconcileFlags) -> Result<i32>
     } else {
         0
     })
+}
+
+/// Logs in with every side of each contradicting set of `plan`, and with
+/// merged candidates where no side does (D40), through `$RUSTORM_SSH` or
+/// `ssh`.
+fn probe_plan(plan: &mut ResolvePlan, timeout: u64) {
+    if plan.items.iter().all(|i| i.rule != Rule::NotProbed) {
+        return;
+    }
+    plan.probe(
+        &SshProber::from_env(),
+        std::time::Duration::from_secs(timeout),
+        DEFAULT_JOBS,
+        None,
+        &mut |_| {},
+    );
+}
+
+/// The side of `item` that `--take-copy` names: the only copy, or the one
+/// in a scoped file.
+fn copy_side(plan: &ResolvePlan, item: usize, scope: Option<&[usize]>) -> Result<usize> {
+    let it = &plan.items[item];
+    let copies: Vec<usize> = (1..it.sides.len())
+        .filter(|&s| scope.is_none_or(|sc| sc.contains(&it.sides[s].block.index)))
+        .collect();
+    match copies.as_slice() {
+        [one] => Ok(*one),
+        _ => Err(Error::AmbiguousCopy {
+            host: it.name.clone(),
+            files: it.sides[1..]
+                .iter()
+                .map(|s| s.block.label.clone())
+                .collect(),
+        }),
+    }
+}
+
+/// Asks about each item of `plan` that needs you: `[l]ive / [c]opy /
+/// [s]kip / [q]uit` for two definitions, `[1]`..`[n]` for more. Each
+/// answer is the user's choice (D41).
+fn ask_plan(plan: &mut ResolvePlan) -> Result<()> {
+    for i in plan.need_you_items() {
+        let it = &plan.items[i];
+        let mut text = format!("\n{}\n", it.line());
+        for (n, s) in it.sides.iter().enumerate() {
+            text.push_str(&format!(
+                "[{}] {}:{}\n{}",
+                n + 1,
+                s.block.label,
+                s.block.line,
+                s.block.text
+            ));
+            if !s.block.text.ends_with('\n') {
+                text.push('\n');
+            }
+        }
+        out::stderr(&text);
+        let side = if it.sides.len() == 2 {
+            let prompt = format!("{}: [l]ive / [c]opy / [k]eys / [s]kip / [q]uit?", it.name);
+            match ask(&prompt, &['l', 'c', 'k', 's', 'q'])? {
+                'l' => 0,
+                'c' => 1,
+                'k' => {
+                    let blocks: Vec<rustorm_core::HostBlock> = it
+                        .sides
+                        .iter()
+                        .map(|s| {
+                            rustorm_core::Config::parse(&s.block.text)
+                                .ok()
+                                .and_then(|c| c.hosts().first().map(|h| (*h).clone()))
+                                .unwrap_or_else(|| rustorm_core::HostBlock::new(&[]))
+                        })
+                        .collect();
+                    let mut picks = Vec::new();
+                    for key in &it.differs {
+                        let prompt = format!(
+                            "  {key}: {} (live) / {} (copy)  [l]ive / [c]opy?",
+                            values(&blocks[0].get_all(key)),
+                            values(&blocks[1].get_all(key))
+                        );
+                        let side = match ask(&prompt, &['l', 'c', 'q'])? {
+                            'l' => 0,
+                            'c' => 1,
+                            _ => return Ok(()),
+                        };
+                        picks.push(Take {
+                            key: key.clone(),
+                            side,
+                        });
+                    }
+                    plan.decide_keys(i, &picks)?;
+                    continue;
+                }
+                's' => continue,
+                _ => break,
+            }
+        } else {
+            let digits: Vec<char> = (1..=it.sides.len().min(9))
+                .filter_map(|n| char::from_digit(n as u32, 10))
+                .collect();
+            let mut choices = digits.clone();
+            choices.extend(['s', 'q']);
+            let prompt = format!("{}: [1]..[{}] / [s]kip / [q]uit?", it.name, digits.len());
+            match ask(&prompt, &choices)? {
+                's' => continue,
+                'q' => break,
+                d => d.to_digit(10).map_or(0, |n| n as usize - 1),
+            }
+        };
+        plan.decide(i, side)?;
+    }
+    Ok(())
+}
+
+/// Asks `[a]dd / [s]kip / [q]uit` for each orphan in `scope` (a host only
+/// a named file holds) and adds the answered ones to the root, or the
+/// `--file` target.
+fn review_orphans(ctx: &Ctx, ws: &mut Workspace, scope: &[usize]) -> Result<()> {
+    let report = ws.reconcile_report(Some(scope));
+    let mut decisions = Vec::new();
+    for (i, pair) in report.items.iter().enumerate() {
+        if pair.kind != PairKind::Orphan {
+            continue;
+        }
+        out::stderr(&format!(
+            "\norphan: {} in {}\n{}",
+            pair.name, pair.copy.label, pair.copy.text
+        ));
+        if !pair.copy.text.ends_with('\n') {
+            out::stderr("\n");
+        }
+        let prompt = format!("{}: [a]dd / [s]kip / [q]uit?", pair.name);
+        match ask(&prompt, &['a', 's', 'q'])? {
+            'a' => decisions.push((i, Decision::Add)),
+            's' => continue,
+            _ => break,
+        }
+    }
+    if decisions.is_empty() {
+        return Ok(());
+    }
+    let add_to = match ctx.file() {
+        Some(f) => Some(ws.resolve_file(f)?),
+        None => None,
+    };
+    let mut change = ws.apply_decisions(&report, &decisions, add_to)?;
+    // The conflict count belongs to reconcile's own flags, not the plan.
+    change
+        .messages
+        .retain(|m| !m.ends_with("remain.") && !m.ends_with("remains."));
+    ctx.finish(ws, change)?;
+    Ok(())
+}
+
+/// `reconcile` without `--list` or a per-host flag, or with `--apply` or
+/// `--review`: the automatic plan (D39–D41). Prints it and changes
+/// nothing; `--apply` writes every resolution after backups and retires
+/// each backup-named file left with no host; `--review` asks about each
+/// host that needs you (and, with `FILE`, each orphan), then writes the
+/// answers and every automatic resolution as `--apply` does.
+fn reconcile_auto(ctx: &Ctx, files: &[String], flags: &ReconcileFlags) -> Result<i32> {
+    if flags.timeout == 0 {
+        return Err(Error::Usage("--timeout must be at least 1.".to_string()));
+    }
+    if !flags.add.is_empty() || flags.retire {
+        return Err(Error::Usage(
+            "--add and --retire work without --apply and --review; run them on their own."
+                .to_string(),
+        ));
+    }
+    if flags.review && !stdin_is_terminal() {
+        return Err(Error::Usage(
+            "--review asks on a terminal; use --apply, or --keep-live and --take-copy.".to_string(),
+        ));
+    }
+    let ws = ctx.load_read()?;
+    let mut ws = ws;
+    let scope = if files.is_empty() {
+        None
+    } else {
+        Some(ws.reconcile_scope(files)?)
+    };
+    let mut plan = ws.resolve_plan(scope.as_deref(), &ctx.env);
+    let mut named: Vec<usize> = Vec::new();
+    let mut choose = |plan: &mut ResolvePlan, host: &str, copy: bool| -> Result<()> {
+        let i = plan
+            .find(host)
+            .ok_or_else(|| Error::NotDuplicated(host.to_string()))?;
+        if named.contains(&i) {
+            return Err(Error::Usage(format!(
+                "{} is decided twice.",
+                plan.items[i].name
+            )));
+        }
+        named.push(i);
+        let side = if copy {
+            copy_side(plan, i, scope.as_deref())?
+        } else {
+            0
+        };
+        plan.decide(i, side)
+    };
+    for h in flags.keep_live {
+        choose(&mut plan, h, false)?;
+    }
+    for h in flags.take_copy {
+        choose(&mut plan, h, true)?;
+    }
+    if flags.all_live || flags.all_copy {
+        for i in 0..plan.items.len() {
+            if named.contains(&i) {
+                continue;
+            }
+            let side = if flags.all_copy {
+                copy_side(&plan, i, scope.as_deref())?
+            } else {
+                0
+            };
+            plan.decide(i, side)?;
+        }
+    }
+    if !flags.no_probe {
+        probe_plan(&mut plan, flags.timeout);
+    }
+    if ctx.json {
+        out::line(&to_json(&plan));
+        return Ok(i32::from(!plan.items.is_empty()));
+    }
+    if !flags.apply && !flags.review {
+        out::stdout(&plan.text());
+        return Ok(i32::from(!plan.items.is_empty()));
+    }
+    if flags.review {
+        out::stderr(&plan.text());
+        ask_plan(&mut plan)?;
+    }
+    let chosen = plan.clone();
+    // Read again: a block changed on disk since the plan is refused as
+    // stale, never written blind.
+    ws = ctx.load()?;
+    let change = ws.apply_plan(&chosen)?;
+    let retire = change.value.retire.clone();
+    // A file that retires moves as it is on disk; it is never rewritten.
+    for &f in &retire {
+        ws.reload_file(f)?;
+    }
+    ctx.finish(&mut ws, change)?;
+    for f in retire {
+        match ws.retire_file(f) {
+            Ok(change) => {
+                for m in &change.messages {
+                    ctx.say(m);
+                }
+            }
+            Err(e) => ctx.warn(&e.to_string()),
+        }
+    }
+    if flags.review {
+        if let Some(scope) = scope.as_deref() {
+            review_orphans(ctx, &mut ws, scope)?;
+        }
+    }
+    let left: Vec<&ResolveItem> = chosen
+        .items
+        .iter()
+        .filter(|i| i.outcome == Outcome::NeedYou)
+        .collect();
+    for it in &left {
+        ctx.say(&it.line());
+    }
+    let choices = chosen
+        .items
+        .iter()
+        .filter(|i| i.rule == Rule::YourChoice)
+        .count();
+    let by_you = if choices > 0 {
+        format!(", {choices} by your choice")
+    } else {
+        String::new()
+    };
+    ctx.say(&format!(
+        "{} resolved automatically{by_you}, {} need you.",
+        chosen.automatic(),
+        left.len()
+    ));
+    Ok(i32::from(!left.is_empty()))
 }
 
 /// The flags of `cleanup`.
@@ -1447,6 +1902,17 @@ fn cleanup(ctx: &Ctx, files: &[String], flags: &CleanupFlags) -> Result<i32> {
             None,
             &mut |_, _| {},
         );
+        // The default probe sends no data (D35); only --auth logs in, and
+        // then the contradicting same-name sets resolve by login (D40).
+        if flags.auth && report.plan.items.iter().any(|i| i.rule == Rule::NotProbed) {
+            report.probe_plan(
+                &SshProber::from_env(),
+                std::time::Duration::from_secs(flags.timeout),
+                DEFAULT_JOBS,
+                None,
+                &mut |_| {},
+            );
+        }
     }
     let listed_code = i32::from(!report.findings.is_empty());
     if ctx.json {

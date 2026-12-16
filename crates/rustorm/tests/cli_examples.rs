@@ -3,7 +3,8 @@
 //! and the exit status with the transcript.
 //!
 //! Each command runs with `HOME` set to a fresh temp directory and
-//! `--config <home>/.ssh/config`. `~` in the command line expands to that
+//! `--config <home>/.ssh/config`. A reset puts the config and every file
+//! the block seeds beside it back to its fixture. `~` in the command line expands to that
 //! home, and `/home/me` in the expected text stands for it. The table
 //! in [`plan`] names, for every command of every block, the fixture the
 //! config is reset to before it (or `None` to continue with the state the
@@ -47,6 +48,7 @@ fn plan(heading: &str) -> Option<Vec<Step>> {
             (None, 0),
         ],
         "show" => vec![(f("show"), 0), (None, 1)],
+        "editor" => vec![(f("show"), 1)],
         "dump" => vec![(f("dump"), 0), (None, 0)],
         "search" => vec![(f("search"), 0), (None, 0), (None, 0), (None, 1)],
         // Reading output (a `##` section): a sectioned file with metadata,
@@ -89,8 +91,9 @@ fn plan(heading: &str) -> Option<Vec<Step>> {
         // it runs after every example that reads it.
         "combine" => vec![
             (f("combine-base"), 0),
-            (None, 1),
-            (None, 0),
+            (f("combine-base"), 0),
+            (f("combine-base"), 1),
+            (f("combine-base"), 0),
             (None, 0),
             (None, 2),
             (f("combine-base"), 0),
@@ -98,6 +101,7 @@ fn plan(heading: &str) -> Option<Vec<Step>> {
             (f("combine-base"), 2),
             (f("combine-base"), 0),
             (f("combine-base"), 0),
+            (f("combine-base"), 2),
             (f("combine-base"), 2),
         ],
         "rename-section" => vec![(f("sections"), 0), (None, 0), (None, 0), (None, 1)],
@@ -115,7 +119,14 @@ fn plan(heading: &str) -> Option<Vec<Step>> {
         ],
         // The reconcile workspace (config.d/cypress and config.d/cypress.bak
         // seeded by [`extra_files`]); each command continues from the last.
+        // The automatic plan, its JSON, --apply and the listing after it;
+        // then the per-host flags from a fresh workspace.
         "reconcile" => vec![
+            (f("reconcile-root"), 1),
+            (None, 1),
+            (None, 1),
+            (None, 0),
+            (None, 0),
             (f("reconcile-root"), 1),
             (None, 1),
             (None, 0),
@@ -136,6 +147,9 @@ fn plan(heading: &str) -> Option<Vec<Step>> {
             (None, 0),
             (None, 2),
         ],
+        // A session of requests, then a client of another protocol; both
+        // read from files seeded by [`extra_files`].
+        "rpc" => vec![(f("set"), 0), (None, 2)],
         "completion" => vec![(f("empty"), 0)],
         "version" => vec![(f("empty"), 0)],
         _ => return None,
@@ -162,6 +176,10 @@ fn extra_files(heading: &str) -> Vec<(&'static str, &'static str)> {
             ("includes-lab", "ranch.d/lab"),
         ],
         "Reading output" => vec![("read-df-austin", "config.d/df-austin")],
+        "rpc" => vec![
+            ("rpc-session", "rpc/session.jsonl"),
+            ("rpc-old-client", "rpc/old-client.jsonl"),
+        ],
         "reconcile" => vec![
             ("reconcile-cypress", "config.d/cypress"),
             ("reconcile-cypress-bak", "config.d/cypress.bak"),
@@ -170,9 +188,39 @@ fn extra_files(heading: &str) -> Vec<(&'static str, &'static str)> {
     }
 }
 
-/// The ssh `cleanup --auth` runs in the examples (`RUSTORM_SSH`): a login
-/// as `admin` is refused, any other succeeds. It never connects anywhere.
-const STUB_SSH: &str = "#!/bin/sh\nif grep -q 'User admin' \"$2\"; then\n  echo \"$7: Permission denied (publickey).\" >&2\n  exit 255\nfi\nexit 0\n";
+/// The ssh the cleanup, reconcile and combine examples log in with
+/// (`RUSTORM_SSH`): a login as `admin` is refused, any other succeeds. It
+/// never connects anywhere.
+#[cfg(unix)]
+const STUB_SSH: (&str, &str) = ("ssh", "#!/bin/sh\nif grep -q 'User admin' \"$2\"; then\n  echo \"$7: Permission denied (publickey).\" >&2\n  exit 255\nfi\nexit 0\n");
+#[cfg(windows)]
+const STUB_SSH: (&str, &str) = ("ssh.cmd", "@echo off\r\nfindstr /C:\"User admin\" \"%~2\" >nul || exit 0\r\n>&2 echo %~7: Permission denied (publickey).\r\nexit 255\r\n");
+
+/// `text` with every path under [`DOC_HOME`] moved to `home` and written
+/// with the platform's separators, escaped on a line of JSON.
+fn localize(text: &str, home: &str) -> String {
+    if !cfg!(windows) {
+        return text.replace(DOC_HOME, home);
+    }
+    let line = |l: &str| {
+        let mut parts = l.split(DOC_HOME);
+        let mut out = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            let end = part
+                .find(|c: char| c.is_whitespace() || "\",?".contains(c))
+                .unwrap_or(part.len());
+            let path = format!("{home}{}", part[..end].replace('/', "\\"));
+            out.push_str(&if l.starts_with(['{', '[']) {
+                path.replace('\\', "\\\\")
+            } else {
+                path
+            });
+            out.push_str(&part[end..]);
+        }
+        out
+    };
+    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
 
 struct Example {
     command: String,
@@ -253,12 +301,14 @@ struct Word {
 }
 
 /// Splits a shell line into words with single quotes, double quotes and
-/// backslash escapes, expands a leading unquoted `~` to `home`, and keeps
+/// backslash escapes, expands a leading unquoted `~` to `home` (the path
+/// then has the platform's separators), and keeps
 /// `|`, `<` and `>` as operator words.
 fn split(line: &str, home: &Path) -> Vec<Word> {
     let mut words = Vec::new();
     let mut cur = String::new();
     let mut in_word = false;
+    let mut tilde = false;
     let mut chars = line.chars().peekable();
     let home = home.display().to_string();
     while let Some(c) = chars.next() {
@@ -270,6 +320,7 @@ fn split(line: &str, home: &Path) -> Vec<Word> {
                         operator: false,
                     });
                     in_word = false;
+                    tilde = false;
                 }
             }
             '|' | '<' | '>' if !in_word => {
@@ -307,8 +358,10 @@ fn split(line: &str, home: &Path) -> Vec<Word> {
             }
             '~' if !in_word && matches!(chars.peek(), None | Some('/' | ' ')) => {
                 in_word = true;
+                tilde = true;
                 cur.push_str(&home);
             }
+            '/' if tilde => cur.push(std::path::MAIN_SEPARATOR),
             _ => {
                 in_word = true;
                 cur.push(c);
@@ -341,6 +394,8 @@ impl Shell {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rustorm"));
         cmd.arg("--config").arg(&self.config).args(args);
         cmd.env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("APPDATA", self.home.join("AppData"))
             .env("USER", "travis")
             .env_remove("RUSTORM_CONFIG")
             .env_remove("RUSTORM_ASSUME_TTY")
@@ -496,10 +551,10 @@ fn every_cli_md_example_matches() {
             last_status: 0,
             ssh: None,
         };
-        if block.heading == "cleanup" {
-            let stub = home.path().join("bin/ssh");
+        if matches!(block.heading.as_str(), "cleanup" | "reconcile" | "combine") {
+            let stub = home.path().join("bin").join(STUB_SSH.0);
             std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
-            std::fs::write(&stub, STUB_SSH).unwrap();
+            std::fs::write(&stub, STUB_SSH.1).unwrap();
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -517,8 +572,13 @@ fn every_cli_md_example_matches() {
             if let Some(name) = reset {
                 std::fs::copy(fixture(name), &shell.config).expect("seed fixture");
                 let _ = std::fs::remove_file(ssh.join("config~"));
+                // A reset starts the block's whole workspace over.
+                let _ = std::fs::remove_dir_all(ssh.join("retired"));
+                for (name, rel) in extra_files(&block.heading) {
+                    std::fs::copy(fixture(name), ssh.join(rel)).expect("seed extra file");
+                }
             }
-            let mut expected = example.expected.replace(DOC_HOME, &home_text);
+            let mut expected = localize(&example.expected, &home_text);
             // A prompt line `… [y/N] y` is the terminal echoing the answer;
             // from a pipe the answer is input and is not echoed.
             let mut answer = None;
@@ -551,7 +611,7 @@ fn every_cli_md_example_matches() {
     );
     assert_eq!(
         blocks.len(),
-        26,
+        28,
         "docs/cli.md has one Examples block per command, plus Reading output"
     );
     assert!(
@@ -577,7 +637,7 @@ fn splitter_handles_quotes_tilde_and_operators() {
             "a b",
             r"c\d",
             "e f",
-            "/h/k",
+            if cfg!(windows) { r"/h\k" } else { "/h/k" },
             "~/q",
             "<",
             "/dev/null"

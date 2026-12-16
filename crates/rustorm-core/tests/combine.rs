@@ -480,8 +480,10 @@ impl Home {
         h
     }
 
+    /// `rel` under the home, with the platform's separators.
     fn path(&self, rel: &str) -> PathBuf {
-        self.dir.path().join(rel)
+        rel.split('/')
+            .fold(self.dir.path().to_path_buf(), |p, c| p.join(c))
     }
 
     fn write(&self, rel: &str, text: &str) {
@@ -725,4 +727,145 @@ fn cmb_9_a_taken_retired_name_gets_a_numeric_suffix() {
     assert_eq!(out.retired[0].to, Some(h.path(".ssh/retired/extra.1")));
     assert_eq!(h.read(".ssh/retired/extra"), "older\n");
     assert_eq!(h.read(".ssh/retired/extra.1"), HOME_EXTRA);
+}
+
+const AUSTIN: &str = "Host *\n    ServerAliveInterval 30\n\nHost p62\n    HostName 192.0.2.62\n\nHost a1\n    HostName a1.lan\n";
+const EVANT: &str = "Host *\n    Compression yes\n\nHost e1\n    HostName e1.lan\n\nHost p62\n    HostName 192.0.2.62\n    IdentityFile ~/.ssh/generic\n";
+
+// TESTMASTER: id=cmbsec-1 tier=? parallel=yes
+#[test]
+fn cmbsec_1_a_later_file_with_a_section_puts_every_host_in_it() {
+    let h = Home::new();
+    h.write("austin", AUSTIN);
+    h.write("evant", EVANT);
+    let mut req = CombineRequest {
+        policy: OnConflict::Keep,
+        ..h.request(&["austin", "evant"], false)
+    };
+    req.sections.insert(h.path("evant"), "evant".into());
+    let (text, report) = req.render(None).unwrap();
+    let expected = format!(
+        "Host *\n    ServerAliveInterval 30\n    Compression yes\n\n{}\nHost e1\n    HostName e1.lan\n\n{}\nHost a1\n    HostName a1.lan\n\nHost p62\n    HostName 192.0.2.62\n",
+        banner("evant"),
+        banner("other")
+    );
+    assert_eq!(text, expected);
+    assert_eq!((report.hosts, report.sections), (3, 2));
+}
+
+// TESTMASTER: id=cmbsec-2 tier=? parallel=yes
+#[test]
+fn cmbsec_2_a_base_with_a_section_names_the_catch_all() {
+    let h = Home::new();
+    h.write("austin", AUSTIN);
+    h.write("evant", EVANT);
+    let mut req = CombineRequest {
+        policy: OnConflict::Keep,
+        ..h.request(&["austin", "evant"], false)
+    };
+    req.sections.insert(h.path("austin"), "austin".into());
+    req.sections.insert(h.path("evant"), "evant".into());
+    let (text, _) = req.render(None).unwrap();
+    let expected = format!(
+        "Host *\n    ServerAliveInterval 30\n    Compression yes\n\n{}\nHost e1\n    HostName e1.lan\n\n{}\nHost a1\n    HostName a1.lan\n\nHost p62\n    HostName 192.0.2.62\n",
+        banner("evant"),
+        banner("austin")
+    );
+    assert_eq!(text, expected);
+}
+
+// TESTMASTER: id=cmbsec-3 tier=? parallel=yes
+#[test]
+fn cmbsec_3_no_section_leaves_the_layout_and_a_stranger_path_is_refused() {
+    let h = Home::new();
+    h.write("austin", AUSTIN);
+    h.write("evant", EVANT);
+    let plain = CombineRequest {
+        policy: OnConflict::Keep,
+        ..h.request(&["austin", "evant"], false)
+    };
+    let mut blank = plain.clone();
+    blank.sections.insert(h.path("evant"), "  ".into());
+    assert_eq!(plain.render(None).unwrap().0, blank.render(None).unwrap().0);
+    assert!(!plain.render(None).unwrap().0.contains("####"));
+    let mut wrong = plain.clone();
+    wrong.sections.insert(h.path("nowhere"), "x".into());
+    let err = wrong.render(None).unwrap_err().to_string();
+    assert!(err.contains("is not one of the files"), "{err}");
+}
+
+// TESTMASTER: id=cmbsec-4 tier=? parallel=yes
+#[test]
+fn cmbsec_4_a_sectioned_base_folds_into_its_section() {
+    let h = Home::new();
+    let base = format!(
+        "Host *\n    User me\n\n{}\nHost b\n    HostName b\n\n{}\nHost a\n    HostName a\n",
+        banner("work"),
+        banner("other")
+    );
+    h.write("base", &base);
+    h.write("evant", "Host e\n    HostName e\n");
+    let mut req = h.request(&["base", "evant"], false);
+    req.sections.insert(h.path("base"), "home".into());
+    let (text, report) = req.render(None).unwrap();
+    assert_eq!(
+        text,
+        format!(
+            "Host *\n    User me\n\n{}\nHost a\n    HostName a\n\nHost b\n    HostName b\n\nHost e\n    HostName e\n",
+            banner("home")
+        )
+    );
+    assert_eq!(report.sections, 1);
+}
+
+// TESTMASTER: id=cmbmrg-1 tier=? parallel=yes
+#[test]
+fn cmbmrg_1_a_merged_block_takes_the_earlier_place() {
+    let h = Home::new();
+    h.write("austin", AUSTIN);
+    h.write("evant", EVANT);
+    let mut req = h.request(&["austin", "evant"], false);
+    req.merged.insert(
+        "p62".into(),
+        "# note: merged\nHost p62\n    HostName 192.0.2.62\n    IdentityFile ~/.ssh/generic"
+            .into(),
+    );
+    let p = req.preview(None).unwrap();
+    assert!(p.is_ready());
+    let c = &p.conflicts[0];
+    assert_eq!(c.decision, Some(HostDecision::Replace));
+    assert!(c.explicit);
+    assert_eq!(
+        c.merged.as_deref(),
+        Some(
+            "# note: merged\nHost p62\n    HostName 192.0.2.62\n    IdentityFile ~/.ssh/generic\n"
+        )
+    );
+    assert_eq!(
+        p.text,
+        "Host *\n    ServerAliveInterval 30\n    Compression yes\n\n# note: merged\nHost p62\n    HostName 192.0.2.62\n    IdentityFile ~/.ssh/generic\n\nHost a1\n    HostName a1.lan\n\nHost e1\n    HostName e1.lan\n"
+    );
+    let out = h.commit(&req).unwrap();
+    assert_eq!(h.read("austin"), out.text);
+}
+
+// TESTMASTER: id=cmbmrg-2 tier=? parallel=yes
+#[test]
+fn cmbmrg_2_bad_merged_blocks_are_refused() {
+    let h = Home::new();
+    h.write("austin", AUSTIN);
+    h.write("evant", EVANT);
+    let mut req = h.request(&["austin", "evant"], false);
+    req.merged.insert("p62".into(), "# nothing".into());
+    let err = req.preview(None).unwrap_err().to_string();
+    assert_eq!(err, "the merged block for p62 is not a Host block.");
+    let mut req = h.request(&["austin", "evant"], false);
+    req.merged.insert("a1".into(), "Host a1\n".into());
+    let err = req.preview(None).unwrap_err().to_string();
+    assert!(err.starts_with("a1 is not a conflict"), "{err}");
+    let mut req = h.request(&["austin", "evant"], false);
+    req.merged.insert("p62".into(), "Host p62\n".into());
+    req.decisions.insert("p62".into(), HostDecision::Keep);
+    let err = req.preview(None).unwrap_err().to_string();
+    assert_eq!(err, "p62 is decided twice.");
 }

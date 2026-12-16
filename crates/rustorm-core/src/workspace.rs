@@ -22,15 +22,15 @@ use serde::{Serialize, Serializer};
 
 use crate::error::join_and;
 use crate::include::{
-    canonical, glob_match, looks_like_backup, IncludeMatch, IncludeStatus, Walked, Walker,
+    canonical, looks_like_backup, pattern_loads, IncludeMatch, IncludeStatus, Walked, Walker,
 };
 use crate::io::{absolute_path, display_path, ConfigFile, WriteOptions};
 use crate::keyspec::SettingChange;
 use crate::model::{HostBlock, HostLocation};
 use crate::ops::{
-    apply_pairs, check_pair, check_set_args, clone_block, serialize_options, validate_name, AddSpec,
-    CheckReport, CloneSpec, EditSpec, Env, HostSelector, ListRow, Matcher, Moved, Placed, Problem,
-    ProblemKind, SectionAdded, SectionRename, SectionSummary,
+    apply_pairs, check_pair, check_set_args, clone_block, serialize_options, validate_name,
+    AddSpec, CheckReport, CloneSpec, EditSpec, Env, HostSelector, ListRow, Matcher, Moved, Placed,
+    Problem, ProblemKind, SectionAdded, SectionRename, SectionSummary,
 };
 use crate::{Error, Result};
 
@@ -228,7 +228,7 @@ impl Workspace {
     /// an empty file; an unreadable root is [`Error::Read`]; an unreadable
     /// included file is recorded in [`Workspace::load_order`] and skipped.
     pub fn load(root: impl Into<PathBuf>) -> Result<Workspace> {
-        let home = dirs::home_dir();
+        let home = crate::home_dir();
         Workspace::load_with_home(root, home.as_deref())
     }
 
@@ -282,6 +282,27 @@ impl Workspace {
                 state: FileState::Loaded(0),
             }],
             files: vec![file],
+            includes: Vec::new(),
+            home: home.map(Path::to_path_buf),
+            write_order: Vec::new(),
+        }
+    }
+
+    /// A workspace of `files` as given, the first as the root, without
+    /// following any `Include` line: ssh's reading order is the order
+    /// given (`combine`'s inputs).
+    pub(crate) fn from_files(files: Vec<ConfigFile>, home: Option<&Path>) -> Workspace {
+        Workspace {
+            load_order: files
+                .iter()
+                .enumerate()
+                .map(|(i, f)| FileEntry {
+                    path: f.path.clone(),
+                    depth: usize::from(i > 0),
+                    state: FileState::Loaded(i),
+                })
+                .collect(),
+            files,
             includes: Vec::new(),
             home: home.map(Path::to_path_buf),
             write_order: Vec::new(),
@@ -511,7 +532,7 @@ impl Workspace {
     /// [`Error::UnknownFile`]. An unreadable file is
     /// [`Error::UnreadableInclude`].
     pub fn resolve_file(&mut self, name: &str) -> Result<usize> {
-        let bare = !name.contains('/') && !name.starts_with('~');
+        let bare = !name.contains(std::path::is_separator) && !name.starts_with('~');
         if bare {
             let hits: Vec<&FileEntry> = self
                 .load_order
@@ -529,7 +550,7 @@ impl Workspace {
                 }
             }
         }
-        let path = match name.strip_prefix("~/") {
+        let path = match strip_home(name) {
             Some(rest) => match &self.home {
                 Some(h) => h.join(rest),
                 None => return Err(Error::UnknownFile(name.to_string())),
@@ -539,13 +560,12 @@ impl Workspace {
         if let Some(e) = self.load_order.iter().find(|e| same_file(&e.path, &path)) {
             return self.entry_index(e);
         }
-        let text = path.display().to_string();
         let matched = self
             .includes
             .iter()
             .flat_map(IncludeMatch::walk)
             .filter_map(|m| m.resolved.as_deref())
-            .any(|pattern| glob_match(pattern, &text));
+            .any(|pattern| pattern_loads(pattern, &path));
         if !matched || path.is_dir() {
             return Err(Error::UnknownFile(name.to_string()));
         }
@@ -603,13 +623,12 @@ impl Workspace {
     pub fn backup_path_for(&self, i: usize) -> PathBuf {
         let path = &self.files[i].path;
         let plain = crate::io::backup_path(path);
-        let text = collapse_slashes(&absolute_path(&plain).display().to_string());
         let matched = self
             .includes
             .iter()
             .flat_map(IncludeMatch::walk)
             .filter_map(|m| m.resolved.as_deref())
-            .any(|pattern| glob_match(&collapse_slashes(pattern), &text));
+            .any(|pattern| pattern_loads(pattern, &plain));
         if matched {
             crate::io::dot_backup_path(path)
         } else {
@@ -1598,18 +1617,10 @@ impl Workspace {
     }
 }
 
-/// `a//b` and `a/b` name the same path; an `Include` pattern expanded from a
-/// `HOME` such as `/tmp//x` (what `mktemp` gives when `TMPDIR` ends in `/`)
-/// carries the doubled form.
-fn collapse_slashes(path: &str) -> String {
-    let mut out = String::with_capacity(path.len());
-    for c in path.chars() {
-        if c == '/' && out.ends_with('/') {
-            continue;
-        }
-        out.push(c);
-    }
-    out
+/// What follows `~/` in `name` (or `~\\` on Windows).
+fn strip_home(name: &str) -> Option<&str> {
+    name.strip_prefix('~')?
+        .strip_prefix(std::path::is_separator)
 }
 
 #[cfg(test)]
@@ -1847,7 +1858,12 @@ mod tests {
         let tmp = home();
         let ssh = tmp.path().join(".ssh");
         let parent = tmp.path().parent().unwrap().display().to_string();
-        let name = tmp.path().file_name().unwrap().to_string_lossy().to_string();
+        let name = tmp
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         let slashed = PathBuf::from(format!("{parent}//{name}"));
         let ws = Workspace::load_with_home(ssh.join("config"), Some(&slashed)).unwrap();
         assert_eq!(ws.backup_path_for(1), ssh.join("config.d/.cypress~"));

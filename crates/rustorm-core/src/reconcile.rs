@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::include::{glob_match, looks_like_backup, IncludeMatch};
+use crate::include::{looks_like_backup, pattern_loads, IncludeMatch};
 use crate::io::{absolute_path, WriteOptions};
 use crate::keys::canonical_key;
 use crate::meta::MetaKey;
@@ -937,13 +937,12 @@ impl Workspace {
             .clone()
             .ok_or_else(|| Error::Usage("no home directory to retire into.".to_string()))?;
         let to = retired_destination(&home, &self.file_name(file), &[]);
-        let text = to.display().to_string();
         let loaded = self
             .includes
             .iter()
             .flat_map(IncludeMatch::walk)
             .filter_map(|m| m.resolved.as_deref())
-            .any(|pattern| glob_match(pattern, &text));
+            .any(|pattern| pattern_loads(pattern, &to));
         if loaded {
             return Err(Error::Usage(format!(
                 "{} is loaded by an Include; not retired.",
@@ -951,6 +950,50 @@ impl Workspace {
             )));
         }
         self.save_file(file, options)?;
+        let from = absolute_path(&self.files[file].path);
+        move_to_retired(&from, &to)?;
+        let msg = format!(
+            "{} retired to {}.",
+            self.display(file),
+            self.display_path(&to)
+        );
+        Ok(Change {
+            value: Retired { from, to },
+            files: vec![file],
+            messages: vec![msg],
+            warnings: Vec::new(),
+        })
+    }
+}
+
+impl Workspace {
+    /// Moves file `file`, as it is on disk, to `~/.ssh/retired/<name>`
+    /// (`.1`, `.2`, ... when taken) without [`Workspace::retire_blockers`]:
+    /// for a backup-named file whose every host [`Workspace::apply_plan`]
+    /// resolved. Unsaved changes to the file are dropped, so the retired
+    /// file keeps every line it had. The root never retires.
+    pub fn retire_file(&mut self, file: usize) -> Result<Change<Retired>> {
+        if file == 0 {
+            return Err(Error::RetireRoot(self.display(0)));
+        }
+        let home = self
+            .home
+            .clone()
+            .ok_or_else(|| Error::Usage("no home directory to retire into.".to_string()))?;
+        let to = retired_destination(&home, &self.file_name(file), &[]);
+        let loaded = self
+            .includes
+            .iter()
+            .flat_map(IncludeMatch::walk)
+            .filter_map(|m| m.resolved.as_deref())
+            .any(|pattern| pattern_loads(pattern, &to));
+        if loaded {
+            return Err(Error::Usage(format!(
+                "{} is loaded by an Include; not retired.",
+                self.display_path(&to)
+            )));
+        }
+        self.reload_file(file)?;
         let from = absolute_path(&self.files[file].path);
         move_to_retired(&from, &to)?;
         let msg = format!(
@@ -1016,7 +1059,7 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 /// Replaces `live`'s body with `copy`'s and its metadata lines with
 /// `copy`'s, keeping `live`'s `Host` line and plain leading comments (D31).
 /// The block keeps whether its last line ended the file without a newline.
-fn take_copy(live: &mut HostBlock, copy: &HostBlock) {
+pub(crate) fn take_copy(live: &mut HostBlock, copy: &HostBlock) {
     let was_terminated = !live.last_line_mut().eol().is_empty();
     live.leading
         .retain(|l| crate::meta::parse_meta_line(l.text()).is_none());
@@ -1045,7 +1088,7 @@ fn take_copy(live: &mut HostBlock, copy: &HostBlock) {
 
 /// Gives `live` `copy`'s values of `key` (an ssh keyword or a metadata
 /// key); a key the copy lacks is removed.
-fn take_key(live: &mut HostBlock, copy: &HostBlock, key: &str) {
+pub(crate) fn take_key(live: &mut HostBlock, copy: &HostBlock, key: &str) {
     if let Some(m) = MetaKey::parse(key) {
         live.set_meta(m, &copy.meta_values(m));
         return;

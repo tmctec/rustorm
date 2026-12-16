@@ -19,20 +19,26 @@ use crate::{Error, Result};
 /// Process context that operations read: the login user and home directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Env {
-    /// `$USER`, the last fallback for a host's user.
+    /// `$USER` (`%USERNAME%` on Windows when `USER` is unset), the last
+    /// fallback for a host's user.
     pub user: Option<String>,
     /// The home directory, for `~` in `IdentityFile` paths.
     pub home: Option<PathBuf>,
 }
 
 impl Env {
-    /// Reads `$USER` and the home directory of the running process.
+    /// Reads the login user and the home directory of the running process.
     pub fn from_process() -> Env {
         Env {
-            user: std::env::var("USER").ok().filter(|u| !u.is_empty()),
-            home: dirs::home_dir(),
+            user: login_user(),
+            home: crate::home_dir(),
         }
     }
+}
+
+fn login_user() -> Option<String> {
+    let var = |k: &str| std::env::var(k).ok().filter(|u| !u.is_empty());
+    var("USER").or_else(|| if cfg!(windows) { var("USERNAME") } else { None })
 }
 
 /// Checks that `name` can be a host name or alias: not empty, no whitespace,

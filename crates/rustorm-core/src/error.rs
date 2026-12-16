@@ -60,6 +60,11 @@ pub enum Error {
     #[error("{}", crate::combine::undecided_message(.0))]
     CombineUndecided(Vec<crate::combine::Conflict>),
 
+    /// `combine` under `--on-conflict auto` left conflicts that need you:
+    /// contradicting values that no probe settled.
+    #[error("{}", crate::combine::need_you_message(.0))]
+    CombineNeedYou(Vec<crate::combine::NeedYou>),
+
     /// A combine input changed on disk since its preview.
     #[error("{0} changed since the preview; preview again.")]
     CombineStale(String),
@@ -281,6 +286,7 @@ impl Error {
             | Error::CleanupStale(_)
             | Error::CombineUndecided(_)
             | Error::CombineStale(_)
+            | Error::CombineNeedYou(_)
             | Error::RetireRoot(_)
             | Error::RetireUnresolved { .. } => 1,
             Error::MoveNeedsTarget

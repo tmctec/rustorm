@@ -43,8 +43,14 @@ This document is the contract the implementation is built against. Each command 
 | D33 | `combine --retire` moves each later input that an `Include` still loads to `~/.ssh/retired/<name>` (`.1`, `.2`, ... when taken) after a successful write. An input no `Include` loads stays where it is and the output says so. `--retire` with `--stdout` is a usage error. | Retire every input; delete the inputs | agreed |
 | D34 | `cleanup` (alias `dedupe`) finds every kind of duplicate host: `same name` (a host in two workspace files, live and copy as `reconcile` pairs them), `dead` (a name defined twice in one file) and `same target` (different names that reach the same `user@hostname:port`). It is read-only unless `--apply` or `--fold` is given; every write goes through the `reconcile` engine after a backup, and no file is ever deleted. | Extend `check` or `reconcile` | agreed |
 | D35 | `cleanup` probes each definition alone, through a temp config holding only its block and the workspace's `Host *` blocks, so a copy ssh never reads is tested too. `Include` and `Match` lines stay out of it. The default probe is a TCP connect that sends no data; `--auth` runs `ssh -o BatchMode=yes <name> true`. A probe reaches only the hosts and ports the config names. | Probe through the live config | agreed |
-| D36 | `cleanup` recommends only what the probes show: the copy when only the copy works, the live definition when only it works, and dropping identical copies and dead blocks that add nothing. When live and copy both work and differ it sends you to `reconcile`; when both fail it says so and recommends nothing. | Keep the live definition by default | agreed |
+| D36 | `cleanup` recommends only what the probes show: the copy when only the copy works, the live definition when only it works, and dropping identical copies and dead blocks that add nothing. A same-name set takes its automatic resolution (D39–D41); when nothing logs in it says so and recommends nothing. | Keep the live definition by default | agreed |
 | D37 | `cleanup --fold HOST` makes `HOST` an alias on the `Host` line of its first same-target name and removes `HOST`'s block. It refuses, exit 2, when the directives or the metadata lines differ (D30). `--apply` never folds. | Fold and keep the first name's metadata | agreed |
+| D38 | `rustorm rpc` serves every rustorm-core operation the TUI uses as JSON lines on stdin and stdout: one request line, one response line, probe results streamed as events before a probing request's response, and `cancel` read while a probe runs. `hello` comes first and refuses a client of another protocol or version with one error line and exit 2. Writes go through the same code, backups and atomic rename as the commands, so `rpc` writes the bytes the commands write. | Link rustorm-core into the TUI through a C ABI | agreed |
+| D39 | `reconcile`, `cleanup` and `combine` resolve every duplicate set automatically, down one ladder: identical after normalization (key case, whitespace and key order ignored), then metadata only (the definition with metadata wins), then superset (one definition holds every directive of the others), then a login probe of each definition and of merged candidates. Only a set where nothing logs in, or that was not probed, needs you. Three or more copies converge in one pass. | Ask about every conflict | agreed |
+| D40 | A probe is `ssh -F <temp> -o BatchMode=yes -o ConnectTimeout=<SECS> <host> true`, where the temp config holds the candidate, the `Host *` blocks and the jump hosts its `ProxyJump` names. Probes run in parallel, and only for sets whose values contradict. When several definitions log in, the rustorm-maintained one (metadata lines or a section banner) wins, then the one in a non-backup file, then the one in the file with the newer modification time, then the one ssh reads first; file order is never called age. Metadata from every definition is kept; on a key clash the value from the file with the newer modification time wins. | Keep the live definition | agreed |
+| D41 | `reconcile` and `cleanup` print the plan, one reason line per host and `N resolved automatically, M need you.`, and change nothing. `--apply` writes every automatic resolution at once after backups, and retires a backup-named file left with no host. `combine` resolves automatically because it writes anyway. A choice you make (`--keep-live`, `--take-copy`, `--keep`, `--replace`, an answer under `--review`) always wins and is never probed. | Apply without `--apply` | agreed |
+| D42 | `rustorm editor NAME` opens the terminal UI on one host: it resolves `NAME` (a primary name or an alias) the way `show` does, then replaces itself with `rustorm-tui --config <file> --edit <primary name>`, adding `--no-backup` when given. `rustorm-tui` is `$RUSTORM_TUI`, else the one beside `rustorm`, else the first on `PATH`. The exit status is the TUI's. | Open the whole TUI and find the host by hand | agreed |
+| D43 | `combine --file-section FILE=SECTION` puts every host of one input in a named section, created when missing; `Host *` still merges into the base's. A conflicting host keeps the earlier block's place. On the base, a file without sections makes `SECTION` its catch-all, and a file with sections folds them into `SECTION`. The desktop apps show each conflict side by side and take each changed run of lines (a change) from the earlier block, the later block or both; a mix writes the merged block in the earlier block's place. | Rename sections by hand after the merge; decide whole blocks only | agreed |
 
 ## Synopsis
 
@@ -58,7 +64,7 @@ rustorm [GLOBAL OPTIONS] <COMMAND> [ARGS]
 |---|---|
 | `-c, --config <FILE>` | Operate on `FILE` instead of `~/.ssh/config`. |
 | `--no-backup` | Do not write `<config>~` before changing the file. |
-| `--json` | Emit JSON instead of text on `list`, `show`, `dump`, `search`, `check`, `includes`, `reconcile`, `cleanup` and `combine`. This is the machine interface; there is no web API. On `list`, `show` and `search` it is the same as `--format json` (see Reading output). |
+| `--json` | Emit JSON instead of text on `list`, `show`, `dump`, `search`, `check`, `includes`, `reconcile`, `cleanup` and `combine`. With `rpc` (D38) it is the machine interface; there is no web API. On `list`, `show` and `search` it is the same as `--format json` (see Reading output). |
 | `--no-color` | Disable ANSI color. `NO_COLOR` in the environment does the same. |
 | `-q, --quiet` | Suppress success messages. Errors still print. |
 | `-s, --section <NAME>` | Section for `add`, `edit`, `clone`, `move`, `list`, `show` and `search`; accepted before or after the command. On the three read commands it selects hosts, the same as `--where section=NAME`. |
@@ -82,6 +88,7 @@ Canonical name first. Every alias in the third column is accepted on the command
 | `delete-all` | `delete_all` | — | `delete_all` | F-08 |
 | `list` | `list` | `list` | `ls` | F-09 |
 | `show` | — | `show` | — | F-10 |
+| `editor` | — | — | — | — |
 | `dump` | — | `dump` | `cat` | F-11 |
 | `search` | `search` | `search` | `find`, `grep` | F-12 |
 | `alias` | — | `alias` | — | F-13 |
@@ -90,6 +97,7 @@ Canonical name first. Every alias in the third column is accepted on the command
 | `check` | — | TODO item | `lint` | F-16 |
 | `reconcile` | — | — | `resolve` | F-61 |
 | `cleanup` | — | — | `dedupe` | F-62 |
+| `rpc` | — | — | — | — |
 | `completion` | contrib script | — | — | F-17 |
 | `sections` | — | — | — | F-20 |
 | `rename-section` | — | — | — | F-21 |
@@ -109,7 +117,7 @@ F-NN ids refer to `docs/features.md`.
 ```
 
 - `root@vps.example.com:2222` sets all three.
-- `vps.example.com:2222` takes the user from `Host *` if it sets `User`, else from `$USER`.
+- `vps.example.com:2222` takes the user from `Host *` if it sets `User`, else from `$USER` (`%USERNAME%` on Windows when `USER` is unset).
 - `vps.example.com` also takes the port from `Host *` if it sets `Port`, else `22`.
 - IPv6 literals go in brackets: `[2001:db8::1]:22`.
 - A non-numeric port is an error.
@@ -178,7 +186,7 @@ The examples in this chapter use this workspace:
 
 **Resolution.**
 
-- An `Include` line takes one or more patterns separated by whitespace. Each pattern is an absolute path, a path starting with `~/` (the home directory), or a path relative to `~/.ssh`, also when `--config` names a root elsewhere.
+- An `Include` line takes one or more patterns separated by whitespace. Each pattern is an absolute path, a path starting with `~/` (the home directory), or a path relative to `~/.ssh`, also when `--config` names a root elsewhere. On Windows the home directory is `%USERPROFILE%`, and `\` separates path components as `/` does.
 - A pattern may hold glob characters (`*`, `?`, `[...]`). Its matches load in lexical order of their paths. A pattern that matches nothing loads nothing and is not an error. Only regular files load; a matched directory is skipped.
 - An included file's own `Include` lines are followed the same way. A file already in the workspace is not loaded again, so an `Include` cycle ends at the first repeat.
 - **Load order** is the order ssh opens the files: the root first, then each `Include`'s matches where the line stands, depth first. Headings, the `includes` listing and the editors' file lists follow it.
@@ -797,6 +805,31 @@ error: nope does not exist.
 
 0 · 1 a name was not found · 3 config file unreadable.
 
+### editor
+
+Origin: rustorm · Status: v1
+
+**Synopsis**
+
+```
+rustorm editor <NAME>
+```
+
+**Description**
+
+Opens `rustorm-tui` with `NAME` selected and the editor focused on its `Host` line, in the file that holds it (D42). `NAME` may be a primary name or an alias. Edit the block, save with `Ctrl-S`, and quit with `q`; the rest of the terminal UI works as usual (`docs/tui.md`). `--config` and `--no-backup` pass through to the TUI. A `NAME` that does not exist fails as `show` does, before the TUI starts.
+
+**Examples**
+
+```
+$ rustorm editor nope
+error: nope does not exist.
+```
+
+**Exit status**
+
+The TUI's exit status · 1 a name was not found · 2 `rustorm-tui` was not found or could not start · 3 config file unreadable.
+
 ### dump
 
 Origin: ssh-config · Status: v1 · Aliases: `cat`
@@ -1041,8 +1074,9 @@ Origin: new · Status: v1 · Aliases: `merge`
 **Synopsis**
 
 ```
-rustorm combine <FILE> <FILE>... [-o <OUTPUT>] [--on-conflict fail|keep|replace]
+rustorm combine <FILE> <FILE>... [-o <OUTPUT>] [--on-conflict auto|fail|keep|replace]
                 [--keep <HOST>]... [--replace <HOST>]... [--retire] [--stdout]
+                [--file-section <FILE=SECTION>]... [--no-probe] [--timeout <SECS>]
 ```
 
 **Description**
@@ -1061,28 +1095,38 @@ A **conflict** is a host whose primary name or alias is already in the result. `
 
 | Policy | Effect |
 |---|---|
-| `fail` (default) | Print every conflict, write nothing, exit 1. |
+| `auto` (default) | Resolve each conflict as `reconcile` does (D39–D41): identical, metadata only, superset, then a login probe of each block and of merged candidates. The result takes the earlier block's place. A conflict that needs you is listed with its reason and nothing is written, exit 1. |
+| `fail` | Print every conflict, write nothing, exit 1. |
 | `keep` | Keep the earlier file's block byte for byte; drop the later one. |
 | `replace` | Replace the earlier block with the later one, in the earlier block's place and section. |
 
 `--keep HOST` and `--replace HOST` decide one conflict each, whatever the policy (D32). `HOST` is the duplicated name or any other name on either block's `Host` line. A conflict no flag names falls to `--on-conflict`, so under `fail` the conflicts left undecided are listed and nothing is written. A named host that is not a conflict, or a host named twice, is a usage error.
 
+**Sections per file.** `--file-section FILE=SECTION` puts every host of the input `FILE` in section `SECTION`, whatever section it had, creating the section before the catch-all when the result lacks it (D43). `FILE` is one of the files as given, or the same file by another path; the split is at the `=` after that path, so a section name may hold `=`. The input's `Host *` still merges into the base's `Host *`, and its other lines land in `SECTION` too. A conflicting host keeps the earlier block's place, whatever the decision. On the base, `--file-section` makes `SECTION` the catch-all of a file without sections, so its hosts and every unsectioned host of a later file join it; a base with sections folds them all into `SECTION`. Without the option every input keeps its own sections.
+
 **Retiring.** `--retire` runs after a successful write (D33). Each later input that an `Include` line of an input still loads moves to `~/.ssh/retired/<name>` (created with mode `0700`; an existing name gets `.1`, `.2`, ...), so ssh reads each host the result holds only once. That input's `still loads` warning gives way to `<input> retired to <path>.` An input no `Include` loads stays where it is: `<input>: no Include loads it; not retired.` The first input never moves. A failed write retires nothing. `--retire` with `--stdout` is a usage error. No file is ever deleted.
 
-The summary line counts the result: `combined N files into OUTPUT: H hosts, S sections, C conflicts.` With `--stdout` the merged text is stdout and the summary goes to stderr. `--json` replaces every line with one object: `{"files": N, "hosts": H, "sections": S, "conflicts": [...], "added": [...], "skipped": [...], "includes": [...], "output": "..."}`; with `--stdout`, `output` is `null` and a `text` field carries the merged file. With `--retire` a `retired` list holds one `{"from": "...", "to": "..."}` per later input, `to` `null` for an input no `Include` loads.
+Under `auto` each resolved host prints its reason line, `<host>: <rule>: <what it keeps>.`, and the summary ends `C conflicts (N resolved automatically, M need you).` A host you name with `--keep` or `--replace` is never probed. `--no-probe` resolves without logging in, so contradicting values need you.
+
+The summary line counts the result: `combined N files into OUTPUT: H hosts, S sections, C conflicts.` With `--stdout` the merged text is stdout and the summary goes to stderr. `--json` replaces every line with one object: `{"files": N, "hosts": H, "sections": S, "conflicts": [...], "added": [...], "skipped": [...], "includes": [...], "output": "..."}`; with `--stdout`, `output` is `null` and a `text` field carries the merged file. With `--retire` a `retired` list holds one `{"from": "...", "to": "..."}` per later input, `to` `null` for an input no `Include` loads. Under `auto` a `resolved` list holds one `{"name", "rule", "reason"}` per resolved host.
 
 **Options**
 
 | Option | Effect |
 |---|---|
 | `-o, --output <FILE>` | Write the result to `FILE` instead of the first input. Backed up first only if it exists. |
-| `--on-conflict <POLICY>` | `fail`, `keep` or `replace`. Default `fail`. |
+| `--on-conflict <POLICY>` | `auto`, `fail`, `keep` or `replace`. Default `auto`. |
 | `--keep <HOST>` | Keep the earlier block of the conflict `HOST`. Repeatable. |
 | `--replace <HOST>` | Put the later block of the conflict `HOST` in the earlier block's place. Repeatable. |
 | `--retire` | After the write, move each later input an `Include` still loads to `~/.ssh/retired/`. |
+| `--file-section <FILE=SECTION>` | Put every host of the input `FILE` in section `SECTION`. Repeatable, once per file. |
 | `--stdout` | Print the result; write no file and no backup. |
+| `--no-probe` | Under `auto`, resolve without logging in to any host. |
+| `--timeout <SECS>` | The bound on each login probe. Default 5; at least 1. |
 
 **Examples**
+
+Where a login as `admin` is refused and any other succeeds:
 
 ```
 $ rustorm combine ~/.ssh/config ~/.ssh/config.d/cypress
@@ -1092,13 +1136,19 @@ warning: Include config.d/* in /home/me/.ssh/config still loads /home/me/.ssh/co
 combined 2 files into /home/me/.ssh/config: 5 hosts, 2 sections, 0 conflicts.
 
 $ rustorm combine ~/.ssh/config ~/.ssh/config.d/legacy
-error: 2 hosts are defined more than once; nothing written. Use --on-conflict keep or replace.
-  nas: /home/me/.ssh/config, /home/me/.ssh/config.d/legacy
-  vps: /home/me/.ssh/config, /home/me/.ssh/config.d/legacy
+vps: only this one logs in: keeps ~/.ssh/config (~/.ssh/config.d/legacy: auth failure).
+nas: rustorm-maintained: 2 log in; keeps ~/.ssh/config, which has metadata or a section banner.
+warning: Include config.d/* in /home/me/.ssh/config still loads /home/me/.ssh/config.d/legacy.
+combined 2 files into /home/me/.ssh/config: 4 hosts, 2 sections, 2 conflicts (2 resolved automatically, 0 need you).
+
+$ rustorm combine ~/.ssh/config ~/.ssh/config.d/legacy --no-probe
+error: 2 conflicts need you; nothing written. Name them with --keep or --replace.
+  nas: need you: HostName differs; not probed
+  vps: need you: HostName and User differ; not probed
 
 $ rustorm combine ~/.ssh/config ~/.ssh/config.d/legacy --on-conflict keep
 warning: Include config.d/* in /home/me/.ssh/config still loads /home/me/.ssh/config.d/legacy.
-combined 2 files into /home/me/.ssh/config: 6 hosts, 2 sections, 2 conflicts.
+combined 2 files into /home/me/.ssh/config: 4 hosts, 2 sections, 2 conflicts.
 
 $ rustorm combine ~/.ssh/config.d/cypress ~/.ssh/config.d/legacy --stdout
 Host *
@@ -1131,7 +1181,7 @@ $ rustorm combine ~/.ssh/config ~/.ssh/config.d/legacy --keep nas --replace vps
 warning: Include config.d/* in /home/me/.ssh/config still loads /home/me/.ssh/config.d/legacy.
 combined 2 files into /home/me/.ssh/config: 4 hosts, 2 sections, 2 conflicts.
 
-$ rustorm combine ~/.ssh/config ~/.ssh/config.d/legacy --keep nas
+$ rustorm combine ~/.ssh/config ~/.ssh/config.d/legacy --on-conflict fail --keep nas
 error: 1 conflict is left undecided; nothing written. Name it with --keep or --replace, or use --on-conflict keep or replace.
   vps: /home/me/.ssh/config, /home/me/.ssh/config.d/legacy
 
@@ -1150,11 +1200,14 @@ combined 2 files into /home/me/.ssh/config: 4 hosts, 2 sections, 2 conflicts.
 
 $ rustorm combine ~/.ssh/config ~/.ssh/config.d/legacy --retire --stdout
 error: --retire moves files after a write; drop --stdout.
+
+$ rustorm combine ~/.ssh/config ~/.ssh/config.d/legacy --file-section evant=work
+error: --file-section evant=work: use FILE=SECTION with FILE one of the files.
 ```
 
 **Exit status**
 
-0 written · 1 conflicts left undecided under `fail` · 2 usage: fewer than two files, a `--keep` or `--replace` host that is not a conflict or is named twice, `--retire` with `--stdout` · 3 an input unreadable, the output unwritable, or an input not movable.
+0 written · 1 conflicts left undecided under `fail`, or a conflict that needs you under `auto` · 2 usage: fewer than two files, a `--keep` or `--replace` host that is not a conflict or is named twice, `--retire` with `--stdout`, `--timeout 0` · 3 an input unreadable, the output unwritable, or an input not movable.
 
 ### includes
 
@@ -1241,7 +1294,7 @@ Reads the config and reports problems without changing anything: keys not in ssh
 
 On a workspace of several files it checks every file and also reports:
 
-- **A host defined in two files.** ssh uses the first definition it reads; the others are dead text. `rustorm reconcile` drops the identical copies and walks through the real conflicts; `rustorm cleanup` probes each definition to show which one works and applies it.
+- **A host defined in two files.** ssh uses the first definition it reads; the others are dead text. `rustorm reconcile --apply` resolves every set it can decide and lists the ones that need you; `rustorm cleanup` also probes each definition to show which one works.
 - **An `Include` that loads a backup.** A matched file whose name ends in `~`, `.bak`, `.orig` or `.old`, or contains `.bak.`, looks like a backup, and its hosts shadow or duplicate the real ones.
 - **An `Include` inside `Host *`.** rustorm and ssh both read it as global (see Included files); moving the line above `Host *` says so plainly.
 
@@ -1281,8 +1334,8 @@ Origin: new · Status: v1 · Aliases: `resolve`
 **Synopsis**
 
 ```
-rustorm reconcile [<FILE>...] [--list]
-                  [--take-copy <HOST>]... [--keep-live <HOST>]... [--add <HOST>]...
+rustorm reconcile [<FILE>...] [--apply | --review] [--no-probe] [--timeout <SECS>]
+                  [--list] [--take-copy <HOST>]... [--keep-live <HOST>]... [--add <HOST>]...
                   [--all-live | --all-copy] [--drop-identical] [--retire]
 ```
 
@@ -1292,7 +1345,29 @@ Resolves the hosts defined in two or more workspace files (D28), the ones `check
 
 With `FILE...` only the copies in those files are in scope. `FILE` is a loaded file's name or a path, as for `--file`.
 
-Each pair is one of:
+**The automatic plan** (D39–D41). Without `--list` or a per-host flag, `reconcile` groups every host defined in two or more files into one set, so a host in three files is one set, and decides each set with the first rule that applies:
+
+| Rule | Applies when | Keeps |
+|---|---|---|
+| `identical` | The directives match with key case, whitespace and key order ignored, and so does the metadata. | The definition ssh reads first in a non-backup file. |
+| `metadata only` | The directives match and only one definition carries metadata lines. | The definition with the metadata. |
+| `metadata merged` | The directives match and several carry different metadata. | Every metadata key; on a clash, the value from the file with the newer modification time. |
+| `superset` | One definition holds every directive of the others, with no contradicting value. | That definition. |
+| `only this one logs in` | Values contradict, and of the definitions only one logs in. | The one that logs in. |
+| `rustorm-maintained`, `non-backup file`, `newer file`, `read first by ssh` | Values contradict, and several log in. | The first by that tie-break, in that order. |
+| `merged definition logs in` | Values contradict, none logs in alone, and a merged candidate (one definition's value for each contradicting key) does. | The merged candidate. |
+
+A set where nothing logs in (`need you: nothing logs in`) or that was not probed (`need you: ... differ; not probed`) needs you. In a set whose values contradict, definitions that match or hold one another's directives form a group: the group's widest definition stands for it in the probes, and `--apply` drops the group's other definitions even while the set needs you, so only the contradiction is left. The probe logs in as D40 says, at most `--timeout` seconds each, all in parallel; `--no-probe` makes no connection at all. Metadata from every definition is kept on every resolution.
+
+`reconcile` prints one reason line per set, `<host>: <rule>: <what it keeps>.`, then `N resolved automatically, M need you.`, and changes nothing. `--json` prints the plan as one object, `{"resolved": N, "need_you": M, "items": [...]}`; each item carries `name`, `names`, `sides` (each `{"file", "line", "section", "text", "maintained", "backup", "modified", "status", "detail"}`, in ssh's reading order), `differs`, `rule` (snake case, such as `metadata_only`), `outcome` (`resolved` or `need_you`), `reason`, `home`, `keep`, `merged`, `meta_from`, `result` (the block as `--apply` writes it) and `groups` (the side indices of each group, the probed one first).
+
+`--apply` writes every resolved set at once: the result goes into the set's first definition in a non-backup file (its `Host` line, section and place stay, D31; the other definitions' names join its `Host` line), and every other definition leaves its file. Each changed file is written once, after its own backup. A file whose name looks like a backup and that holds no host afterwards moves, unchanged, to `~/.ssh/retired/`. Messages are the reason lines, then the sets that still need you, then the counts.
+
+`--review` asks, on a terminal, about each set that needs you: `[l]ive / [c]opy / [k]eys / [s]kip / [q]uit` for two definitions, `[1]`..`[n] / [s]kip / [q]uit` for more. With `FILE...` it then asks `[a]dd / [s]kip / [q]uit` for each orphan. Your answers and every automatic resolution are then written as `--apply` writes them.
+
+`--keep-live HOST` and `--take-copy HOST` given with `--apply` are your choice for that set (D41), as are `--all-live` and `--all-copy` for every other set.
+
+**Pairs.** `--list` and the per-host flags without `--apply` work on pairs. Each pair is one of:
 
 | Kind | Meaning |
 |---|---|
@@ -1302,9 +1377,9 @@ Each pair is one of:
 
 **Listing.** `--list` prints `N conflicts, M identical, K orphans across F files`, where `F` counts the files holding a pair or an orphan, then a unified diff per conflict, live first, over the normalized block (metadata lines, the `Host` line, one line per directive), then one `orphan: <host> in <file>` line per orphan. A blank line separates the diffs. Listing is what `reconcile` does off a terminal when no decision is given. `--json` prints the report as one object, `{"conflicts": N, "identical": M, "orphans": K, "files": F, "items": [...]}`; each item carries `name`, `names` (every name the pair shares), `kind`, `live` and `copy` (each `{"file", "line", "section", "text"}`, `live` `null` for an orphan), `live_is_backup`, `note`, `keys` (each differing key with its `live` and `copy` values) and `diff`. `--json` applies nothing; given with a decision it is a usage error.
 
-**On a terminal**, without a decision, each conflict prints its two blocks side by side, live on the left, and asks `[l]ive / [c]opy / [k]eys / [s]kip / [q]uit`. `k` asks once per differing key, `[l]ive / [c]opy`, and builds the result from the picks. With `FILE...` each orphan asks `[a]dd / [s]kip / [q]uit`. `q`, or the end of input, stops asking and applies the decisions made so far. The blocks and prompts go to stderr, the messages to stdout. With `--retire` the questions come first.
+**On a terminal** with `--retire` and no decision, each conflict prints its two blocks side by side, live on the left, and asks `[l]ive / [c]opy / [k]eys / [s]kip / [q]uit`. `k` asks once per differing key, `[l]ive / [c]opy`, and builds the result from the picks. Each orphan asks `[a]dd / [s]kip / [q]uit`. `q`, or the end of input, stops asking and applies the decisions made so far, then retires. The blocks and prompts go to stderr, the messages to stdout.
 
-**Decisions** without a terminal:
+**Decisions** on pairs:
 
 | Decision | Effect |
 |---|---|
@@ -1323,7 +1398,11 @@ A host flag repeats for several hosts. A host with copies in two files needs the
 
 | Option | Effect |
 |---|---|
-| `--list` | Print the report; decide nothing. Given with a decision it is a usage error. |
+| `--apply` | Write every automatic resolution, after backups. |
+| `--review` | On a terminal, ask about each set that needs you, then write as `--apply` does. |
+| `--no-probe` | Resolve without logging in to any host. |
+| `--timeout <SECS>` | The bound on each login probe. Default 5; at least 1. |
+| `--list` | Print the pair report; decide nothing. Given with a decision it is a usage error. |
 | `--take-copy <HOST>` | Take the copy for `HOST`. Repeatable. |
 | `--keep-live <HOST>` | Keep the live definition of `HOST`, or leave the orphan `HOST` out. Repeatable. |
 | `--add <HOST>` | Move the orphan `HOST` into the root or the `--file` target. Repeatable. |
@@ -1334,9 +1413,33 @@ A host flag repeats for several hosts. A host with copies in two files needs the
 
 **Examples**
 
-On the root `Include ~/.ssh/config.d/*` with `github`, `~/.ssh/config.d/cypress` holding `cypressPro`, `cypressPro-ext` and `lab-1`, and a stray `~/.ssh/config.d/cypress.bak` holding the same three plus `printer`:
+On the root `Include ~/.ssh/config.d/*` with `github`, `~/.ssh/config.d/cypress` holding `cypressPro`, `cypressPro-ext` and `lab-1`, and a stray `~/.ssh/config.d/cypress.bak` holding the same three plus `printer`, where both `cypressPro` definitions log in, the plan, its JSON, `--apply` and the listing after it come first. `printer` stays in `~/.ssh/config.d/cypress.bak`, so the file does not retire. The pair report and the per-host flags follow, from the same workspace as it was:
 
 ```
+$ rustorm reconcile --no-probe
+cypressPro: need you: HostName differs; not probed.
+cypressPro-ext: identical: keeps ~/.ssh/config.d/cypress, drops ~/.ssh/config.d/cypress.bak.
+lab-1: metadata only: keeps the definition with metadata in ~/.ssh/config.d/cypress, drops ~/.ssh/config.d/cypress.bak.
+2 resolved automatically, 1 need you.
+
+$ rustorm --json reconcile --no-probe
+{"resolved":2,"need_you":1,"items":[{"name":"cypressPro","names":["cypressPro"], ...}
+
+$ rustorm reconcile
+cypressPro: non-backup file: 2 log in; keeps ~/.ssh/config.d/cypress, which is not in a backup file.
+cypressPro-ext: identical: keeps ~/.ssh/config.d/cypress, drops ~/.ssh/config.d/cypress.bak.
+lab-1: metadata only: keeps the definition with metadata in ~/.ssh/config.d/cypress, drops ~/.ssh/config.d/cypress.bak.
+3 resolved automatically, 0 need you.
+
+$ rustorm reconcile --apply
+cypressPro: non-backup file: 2 log in; keeps ~/.ssh/config.d/cypress, which is not in a backup file.
+cypressPro-ext: identical: keeps ~/.ssh/config.d/cypress, drops ~/.ssh/config.d/cypress.bak.
+lab-1: metadata only: keeps the definition with metadata in ~/.ssh/config.d/cypress, drops ~/.ssh/config.d/cypress.bak.
+3 resolved automatically, 0 need you.
+
+$ rustorm reconcile --list
+0 conflicts, 0 identical, 0 orphans across 0 files
+
 $ rustorm reconcile --list
 2 conflicts, 1 identical, 0 orphans across 2 files
 --- ~/.ssh/config.d/cypress (live)
@@ -1391,7 +1494,7 @@ error: nas is not defined in two workspace files.
 
 **Exit status**
 
-0 no conflict in scope left undecided · 1 conflicts remain, or a `--retire` refused · 2 usage: an unknown or undecidable host, a host decided twice, `--retire` without `FILE`, `--json` or `--list` with a decision, `--all-live` with `--all-copy` · 3 a file unreadable, unwritable or not movable.
+0 no conflict in scope left undecided; for the plan without `--apply`, no duplicate at all · 1 conflicts remain, a set needs you, the plan holds a set to resolve, or a `--retire` refused · 2 usage: an unknown or undecidable host, a host decided twice, `--retire` without `FILE`, `--json` or `--list` with a decision, `--all-live` with `--all-copy`, `--review` off a terminal, `--add` or `--retire` with `--apply`, `--timeout 0` · 3 a file unreadable, unwritable or not movable.
 
 ### cleanup
 
@@ -1436,18 +1539,19 @@ The default probe resolves the `HostName` and opens a TCP connection to its port
 | Finding | Recommendation |
 |---|---|
 | same name, identical (D30) | Drop the copy's block from the copy's file. |
-| same name, only the copy works | Take the copy: the live block takes the copy's body and metadata lines (D31), and the copy's block leaves the copy's file. |
+| same name, only the copy works (before a login probe) | Take the copy: the live block takes the copy's body and metadata lines (D31), and the copy's block leaves the copy's file. |
 | same name, only live works | Keep live; drop the failing copy's block from the copy's file. |
-| same name, both work and differ | None; decide with `rustorm reconcile`. |
+| same name, resolved automatically (D39–D41) | Resolve: the set's result goes into one definition and the others leave their files, as `reconcile --apply` writes it. The text is the reason line. |
+| same name, nothing logs in | None; the text names each definition's login status. |
 | same name, both fail | None; the report says both fail. |
 | dead, adds nothing | Drop the dead block. A dead block adds nothing when its names all appear on the first block's `Host` line and each of its directives is a single-valued key the first block sets, or a line the first block already has. |
 | dead, adds a key | None; the report names the keys ssh still reads from it. |
 | same target, identical apart from the names | Fold with `--fold`, which `--apply` never does (D37). |
 | same target, settings differ | None; the report names the differing keys. |
 
-A conflict without a status for both sides, from `--no-probe` or `needs --auth`, gets no recommendation until it is probed.
+With `--auth`, a same-name set whose values contradict is also logged in to, alone and as merged candidates, the way `reconcile` probes it (D40), and its result replaces the recommendation above. A conflict without a status for both sides, from `--no-probe` or `needs --auth`, gets no recommendation until it is probed.
 
-**Report.** Each finding prints `<kind>: <names>`, one line per definition with its role, its `file:line`, its `user@hostname:port` and its status, then `recommendation: ...`. A same-target finding prints the shared target on its first line and each name in place of the role. A blank line separates findings; `N findings in H hosts.` closes the report, or `no duplicates in H hosts.` when there is none. `--json` prints one object, `{"findings": [...], "hosts": H}`; each finding carries `kind` (`same_name`, `dead` or `same_target`), `names`, `target` (the shared target of a same-target finding, else `null`), `definitions` (each `{"role", "name", "file", "line", "section", "text", "target", "status", "detail"}`, `status` in snake case such as `dns_failure`, `null` when not probed, and `detail` the probe's error text or `null`) and `recommendation` (`{"action", "text"}`, `action` one of `take_copy`, `drop_copy`, `drop_identical`, `drop_dead`, `fold` or `null`).
+**Report.** Each finding prints `<kind>: <names>`, one line per definition with its role, its `file:line`, its `user@hostname:port` and its status, then `recommendation: ...`. A same-target finding prints the shared target on its first line and each name in place of the role. A blank line separates findings; `N resolved automatically, M need you.` counts the findings `--apply` takes and the others (folds included), and `N findings in H hosts.` closes the report, or `no duplicates in H hosts.` when there is none. `--json` prints one object, `{"findings": [...], "hosts": H}`; each finding carries `kind` (`same_name`, `dead` or `same_target`), `names`, `target` (the shared target of a same-target finding, else `null`), `definitions` (each `{"role", "name", "file", "line", "section", "text", "target", "status", "detail"}`, `status` in snake case such as `dns_failure`, `null` when not probed, and `detail` the probe's error text or `null`) and `recommendation` (`{"action", "text"}`, `action` one of `take_copy`, `drop_copy`, `drop_identical`, `drop_dead`, `fold`, `resolve` or `null`), and on a same-name finding `rule`, the rule of its automatic resolution.
 
 **Applying.** `--apply` probes, then applies every recommendation except folds; `--fold HOST` folds `HOST` into the first other name of its same-target finding (D37). Both read the files again first and refuse a block that changed on disk since the report as stale. Every changed file is checked for writability, then written once after its own backup (see Included files); a failure writes nothing. Messages name each change, then `N findings remain.` or `no findings remain.`, counting the findings left in scope after the run.
 
@@ -1484,6 +1588,7 @@ same target: web, web-prod (deploy@web.example.com:22)
   web-prod  ~/.ssh/config:11  not probed
   recommendation: fold web-prod into web with --fold web-prod.
 
+1 resolved automatically, 2 need you.
 3 findings in 6 hosts.
 
 $ rustorm --json cleanup --no-probe
@@ -1493,7 +1598,7 @@ $ rustorm cleanup --auth
 same name: vps
   live  ~/.ssh/config.d/vps:1      admin@vps.example.com:22   auth failure
   copy  ~/.ssh/config.d/vps.bak:1  travis@vps.example.com:22  works
-  recommendation: take the copy; only the copy works.
+  recommendation: only this one logs in: keeps ~/.ssh/config.d/vps.bak (~/.ssh/config.d/vps: auth failure).
 
 dead: nas
   first  ~/.ssh/config:3   travis@192.168.1.10:22  works
@@ -1505,10 +1610,11 @@ same target: web, web-prod (deploy@web.example.com:22)
   web-prod  ~/.ssh/config:11  works
   recommendation: fold web-prod into web with --fold web-prod.
 
+2 resolved automatically, 1 need you.
 3 findings in 6 hosts.
 
 $ rustorm cleanup --auth --apply
-vps: moved the copy from ~/.ssh/config.d/vps.bak into ~/.ssh/config.d/vps; only the copy works.
+vps: only this one logs in: keeps ~/.ssh/config.d/vps.bak (~/.ssh/config.d/vps: auth failure).
 nas: dropped the dead block at ~/.ssh/config:15.
 1 finding remains.
 
@@ -1526,6 +1632,95 @@ error: --no-probe and --auth conflict.
 **Exit status**
 
 0 no finding left in scope · 1 findings remain, or a block changed since the report · 2 usage: `--no-probe` with `--auth`, `--json` with `--apply` or `--fold`, `--timeout 0`, a `--fold` host in no same-target finding or whose settings differ · 3 a file unreadable or unwritable.
+
+### rpc
+
+Origin: new · Status: v1
+
+**Synopsis**
+
+```
+rustorm rpc
+```
+
+**Description**
+
+Serves the rustorm-core operations as JSON lines on stdin and stdout (D38), for the TUI, the parity harness and scripts. `--config` names the root, `--no-backup` skips the backups, and `RUSTORM_SSH` names the ssh a probe runs, as for the commands. The server answers each request in order and exits 0 at the end of input.
+
+A request is one line: `{"id": ID, "method": "NAME", "params": {...}}`. `ID` is any JSON value and comes back on every line about the request; `params` is optional. Each request gets exactly one response line: `{"id": ID, "result": ...}`, or `{"id": ID, "error": {"code": N, "kind": "KIND", "message": "..."}}`, where `code` is the exit status the same failure has on the command line and `kind` is one of:
+
+| Kind | Meaning |
+|---|---|
+| `parse` | The line is not JSON, or has no `method`, or `params` is not an object. `id` is `null` when it could not be read. |
+| `handshake` | A request came before `hello`. |
+| `version` | `hello` named another protocol or version. The server then exits 2. |
+| `unknown_method` | `method` names no method. |
+| `params` | A parameter is missing or has the wrong type, or names a report, plan or preview the session does not hold. |
+| `core` | The operation refused, with the command's message. |
+
+A refused request writes nothing, and the server keeps serving. A probing request (`reconcile` and `combine_preview` with `"probe": true`, `cleanup` with `"probe": "tcp"`, `"auth"` or `"login"`) first streams one `{"id": ID, "event": "probe", "data": {...}}` line per probe result. `{"method": "cancel", "params": {"request": ID}}` is read at once, even while that request probes: no further probe starts, the request answers at once with what it has, and a cancelled plan never applies. Object keys are in alphabetical order on every line.
+
+`carry` names an earlier `plan_id`, `preview_id` or `report_id` of the same method's kind: login results from it hold for every block that did not change, so a decision does not probe again. `cleanup` with `"probe": "login"` logs in only to the same-name hosts whose values contradict.
+
+`combine_preview` takes `sections`, an object of file to section name (`--file-section`), and `takes`, an object of host to one `"earlier"`, `"later"` or `"both"` per change (D43). All `earlier` is `keep`, all `later` is `replace`, and a mix writes a merged block. Each conflict in the preview carries `changes`, the number of changes, and `rows`, its two blocks side by side: `earlier` and `later` (a line or `null`), `kind` (`equal`, `changed`, `earlier_only` or `later_only`), `change` (the change's index or `null`) and `spans` (the byte range that differs in each line, or `null`).
+
+Every write reads the files again, writes each changed file once after its backup through a temporary file and a rename, so a killed server leaves each file with its old or its new bytes, and returns `{"messages": [...], "warnings": [...], "files": [...]}`. A request that decides a report, plan or preview refuses a block that changed since, as the commands do.
+
+| Method | Params | Result |
+|---|---|---|
+| `hello` | `protocol` (1), `version` (optional) | `{"rustorm", "protocol", "methods"}` |
+| `load` | `config` (optional: a new root) | The root, the load order, the host count, the load warnings |
+| `rows` | — | One `list --json` row per host |
+| `sections` | — | The `sections --json` list |
+| `files` | — | The load order and the `includes --json` tree |
+| `show` | `names` | The hosts and the warnings |
+| `dump` | `file` | The file's path and text |
+| `check` | — | The `check --json` report |
+| `add`, `edit` | `name`, `uri`, `identity`, `options` (`KEY=VALUE` strings), `file`, `section` | A write |
+| `set` | `name`, `pairs` (`KEY`, `VALUE`, ...), `regex`, `append`, `tags`, `untags`, `file` | A write |
+| `unset` | `name`, `keys`, `regex`, `file` | A write |
+| `clone` | `name`, `new_name`, `keep_hostname`, `pairs`, `file`, `section` | A write |
+| `move` | `name`, `new_name`, `section`, `file` | A write |
+| `delete`, `delete_all` | `names`; `file` | A write |
+| `alias`, `unalias` | `name`, `aliases`, `file` | A write |
+| `add_section`, `rename_section` | `name`, `before`; `old`, `new`; `file` | A write |
+| `settings` | `name` | The settings form's rows: `key`, `group`, `multi`, `value`, `inherited`, `choices` |
+| `apply_settings` | `name`, `changes` (each `{"key", "values"}`), `file` | A write |
+| `save_text` | `file`, `text` | Writes the editor buffer as the file |
+| `combine_preview` | `inputs`, `output`, `policy`, `keep`, `replace`, `takes`, `sections`, `retire`, `probe`, `timeout`, `carry` | `{"preview_id", "preview", "ready"}` |
+| `combine_commit` | `preview_id`, `keep`, `replace` | The output, the report, the reason lines, the summary, the retired inputs |
+| `reconcile` | `files`, `probe`, `timeout`, `carry` | `{"plan_id", "plan", "text"}`: the automatic plan (D39–D41) |
+| `reconcile_apply` | `plan_id`, `choices` (each `{"host", "side"}`) | A write, the retired files and the counts |
+| `reconcile_list` | `files` | `{"report_id", "report", "text"}`: the pair report |
+| `reconcile_decide` | `report_id`, `decisions` (each `{"host", "decision"}`), `add_to` | A write, the decided names and the conflicts left |
+| `retire` | `file`, `decided` | The move |
+| `cleanup` | `files`, `probe` (`none`, `tcp`, `auth` or `login`), `timeout`, `carry` | `{"report_id", "report", "applicable", "summary", "text", "cancelled"}` |
+| `cleanup_apply` | `report_id`, `findings` (default: every applicable one) | A write and the findings left |
+| `cleanup_fold` | `report_id`, `host` | A write |
+| `cancel` | `request` | `{"request"}` |
+
+A decision is `"keep_live"`, `"take_copy"`, `"add"`, `"drop_identical"`, `"drop_copy"`, `"skip"` or `{"keys": [{"key": "...", "pick": "live"|"copy"}]}`.
+
+**Examples**
+
+With `~/.ssh/rpc/session.jsonl` holding a `hello`, a `set`, a `sections`, a `set` on a missing host, an unknown method and a line that is not JSON, and `~/.ssh/rpc/old-client.jsonl` holding a `hello` for protocol 2:
+
+```
+$ rustorm rpc < ~/.ssh/rpc/session.jsonl
+{"id":0,"result":{"methods":["hello","load","rows", ...}
+{"id":1,"result":{"files":["/home/me/.ssh/config"],"messages":["vps updated."],"warnings":[]}}
+{"id":2,"result":[]}
+{"error":{"code":1,"kind":"core","message":"nosuch does not exist."},"id":3}
+{"error":{"code":2,"kind":"unknown_method","message":"frobnicate is not an rpc method; hello lists them."},"id":4}
+{"error":{"code":2,"kind":"parse","message":"not JSON: expected ident at line 1 column 2."},"id":null}
+
+$ rustorm rpc < ~/.ssh/rpc/old-client.jsonl
+{"error":{"code":2,"kind":"version","message":"rustorm 0.1.0 speaks rpc protocol 1; the client is unversioned with protocol 2."},"id":0}
+```
+
+**Exit status**
+
+0 end of input · 2 a `hello` for another protocol or version.
 
 ### completion
 

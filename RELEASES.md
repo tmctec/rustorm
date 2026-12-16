@@ -1,5 +1,22 @@
 # Releases
 
+## 2026-12-15 — Duplicate hosts settle themselves, and a second desktop app
+
+**New**
+- rustorm sorts out duplicate hosts for you. When two files define the same host, it keeps the right one: the matching copy, the one with your notes, the more complete one, or the one that actually logs in. It tells you why for each host and asks only about the ones it cannot decide.
+- `rustorm reconcile` shows that plan, and `rustorm reconcile --apply` carries it out, with a backup of every file first. Use `--no-probe` if you do not want it to log in to anything.
+- `rustorm-gpui` is a second desktop app with the same features as `rustorm-gui`. Pick it if you have a thousand hosts or more: scrolling stays smooth.
+- When you merge files, clashing hosts appear side by side, and you can take each change from either file or both. You can also send all of a file's hosts into one section.
+- `rustorm editor vps` opens the terminal editor right at that host.
+
+**Improved**
+- The terminal UI is rebuilt. Every view and key works as before. Building it from source needs Go as well as Rust.
+- `rustorm combine` settles clashes by itself and writes the result when nothing is left for you. Add `--on-conflict fail` to list every clash and write nothing.
+- rustorm works properly on Windows: it finds your config in your user folder and follows `Include` lines.
+
+**Fixed**
+- Testing a host behind a jump host stops on time instead of hanging for about 30 seconds.
+
 ## 2026-11-12 — Find duplicate hosts, see which one works, and merge files from the UIs
 
 **New**

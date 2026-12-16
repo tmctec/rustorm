@@ -171,3 +171,29 @@ pub fn shown(h: &Harness<'static, App>, label: &str) -> bool {
 pub fn shown_contains(h: &Harness<'static, App>, text: &str) -> bool {
     h.query_all_by_label_contains(text).next().is_some()
 }
+
+/// True while a dialog's probes or logins run.
+pub fn probing(app: &App) -> bool {
+    app.conflicts().is_some_and(|v| v.auto().probing())
+        || app.combine().is_some_and(|v| v.probing())
+        || app.cleanup().is_some_and(|v| v.probing())
+}
+
+/// Runs frames until no repaint is pending, as `Harness::run` does, at
+/// most twenty seconds while probes run: each result asks for a repaint as
+/// it lands, which can exceed `Harness::run`'s step limit. Probes may still
+/// run on return. A click can start probes that all land before the next
+/// check, so the limit may be exceeded four times with no probe running; a
+/// UI that repaints forever still fails.
+#[track_caller]
+pub fn settle(h: &mut Harness<'static, App>) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut idle = 0;
+    while let Err(e) = h.try_run() {
+        if !probing(h.state()) {
+            idle += 1;
+        }
+        assert!(idle < 5 && std::time::Instant::now() < until, "{e}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}

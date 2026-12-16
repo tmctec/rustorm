@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 132" role="img" aria-label="Cold start, 1,000 hosts">
+<style>
+svg{--surface:#ffffff;--ink:#191919;--soft:#666666;--grid:#e6e6e6;--egui:#257de0;--gpui:#f47230}
+@media (prefers-color-scheme:dark){svg{--surface:#191919;--ink:#efefef;--soft:#9c9c9c;--grid:#383838;--egui:#338ced;--gpui:#e76624}}
+text{font:13px system-ui,sans-serif;fill:var(--ink)}.s{fill:var(--soft)}
+</style>
+<rect width="760" height="132" fill="var(--surface)"/>
+<rect x="104" y="10" width="12" height="12" rx="3" fill="var(--egui)"/>
+<text x="122" y="21">egui</text>
+<rect x="174" y="10" width="12" height="12" rx="3" fill="var(--gpui)"/>
+<text x="192" y="21">gpui</text>
+<text class="s" x="254" y="21">bar: median, dot: one run, ms</text>
+<line x1="104.0" x2="104.0" y1="34" y2="106" stroke="var(--grid)"/>
+<text class="s" x="104.0" y="124" text-anchor="middle">0</text>
+<line x1="218.4" x2="218.4" y1="34" y2="106" stroke="var(--grid)"/>
+<text class="s" x="218.4" y="124" text-anchor="middle">100</text>
+<line x1="332.8" x2="332.8" y1="34" y2="106" stroke="var(--grid)"/>
+<text class="s" x="332.8" y="124" text-anchor="middle">200</text>
+<line x1="447.2" x2="447.2" y1="34" y2="106" stroke="var(--grid)"/>
+<text class="s" x="447.2" y="124" text-anchor="middle">300</text>
+<line x1="561.6" x2="561.6" y1="34" y2="106" stroke="var(--grid)"/>
+<text class="s" x="561.6" y="124" text-anchor="middle">400</text>
+<line x1="676.0" x2="676.0" y1="34" y2="106" stroke="var(--grid)"/>
+<text class="s" x="676.0" y="124" text-anchor="middle">500</text>
+<text x="92" y="68" text-anchor="end">1,000 hosts</text>
+<g class="m" tabindex="0" data-tip="1,000 hosts, egui: median 451 ms, runs 408 to 493"><rect x="104" y="40" width="656" height="24" fill="transparent"/><path d="M104 45.0h511.8a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0h-511.8z" fill="var(--egui)"/>
+<circle cx="624.3" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="636.3" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="570.2" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="580.1" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="615.2" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="668.0" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="638.4" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="597.9" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="625.8" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="613.9" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="640.9" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="615.4" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="627.9" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="601.2" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="662.0" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="648.4" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="577.9" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="591.5" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="605.3" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="631.7" cy="52.0" r="4" fill="var(--egui)" stroke="var(--surface)" stroke-width="2"/>
+<text x="677.0" y="56.5">451</text></g>
+<g class="m" tabindex="0" data-tip="1,000 hosts, gpui: median 432 ms, runs 412 to 467"><rect x="104" y="64" width="656" height="24" fill="transparent"/><path d="M104 69.0h490.1a4.0 4.0 0 0 1 4.0 4.0v6.0a4.0 4.0 0 0 1 -4.0 4.0h-490.1z" fill="var(--gpui)"/>
+<circle cx="608.9" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="613.7" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="607.1" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="597.7" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="582.5" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="584.8" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="638.3" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="592.6" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="596.8" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="632.1" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="586.4" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="598.6" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="602.5" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="589.4" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="617.4" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="574.9" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="598.5" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="586.6" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="586.3" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<circle cx="615.7" cy="76.0" r="4" fill="var(--gpui)" stroke="var(--surface)" stroke-width="2"/>
+<text x="647.3" y="80.5">432</text></g>
+</svg>

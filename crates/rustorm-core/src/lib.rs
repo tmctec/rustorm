@@ -22,6 +22,9 @@
 //! - [`cleanup`](mod@cleanup): every duplicate host (same name, dead block,
 //!   same target), probed alone with an injectable [`Prober`], applied
 //!   through the reconcile engine, and folded.
+//! - [`resolve`](mod@resolve): automatic resolution of every duplicate
+//!   set: normalize, prefer rustorm-maintained metadata, probe each side
+//!   and merged candidates, and apply the plan in one go.
 //! - [`userconfig`]: rustorm's own TOML config (command aliases, defaults).
 //! - [`Error`]: one error type with CLI messages and exit codes.
 #![warn(missing_docs)]
@@ -41,6 +44,7 @@ pub mod model;
 pub mod ops;
 pub mod projection;
 pub mod reconcile;
+pub mod resolve;
 pub mod uri;
 pub mod userconfig;
 pub mod workspace;
@@ -51,10 +55,10 @@ pub use cleanup::{
     Role, SshProber, TcpProber, DEFAULT_JOBS, DEFAULT_TIMEOUT, SSH_ENV,
 };
 pub use combine::{
-    combine, combine_with, host_decisions, load_inputs, CombineInput, CombineOutcome,
-    CombinePreview, CombineReport, CombineRequest, CombineRetired, Conflict, DefaultsAdded,
-    DefaultsSkipped, Fingerprint, HostDecision, HostDecisions, IncludeWarning, OnConflict,
-    PreviewConflict,
+    combine, combine_planned, combine_with, host_decisions, load_inputs, AutoResolved,
+    CombineInput, CombineOutcome, CombinePreview, CombineReport, CombineRequest, CombineRetired,
+    Conflict, DefaultsAdded, DefaultsSkipped, Fingerprint, HostDecision, HostDecisions,
+    IncludeWarning, NeedYou, OnConflict, PreviewConflict,
 };
 pub use error::{join_and, Error, Result};
 pub use include::{
@@ -62,7 +66,7 @@ pub use include::{
     resolve_includes, IncludeLine, IncludeMatch, IncludePlacement, IncludeStatus, IncludedFile,
 };
 pub use io::{
-    absolute_path, backup_path, default_config_path, display_path, dot_backup_path,
+    absolute_path, backup_path, default_config_path, display_path, dot_backup_path, home_dir,
     resolve_config_path, write_text, write_text_with_backup, ConfigFile, WriteOptions,
 };
 pub use keys::{canonical_key, is_known_key, is_multi_valued, KNOWN_KEYS, MULTI_VALUED_KEYS};
@@ -89,6 +93,10 @@ pub use projection::{
 pub use reconcile::{
     key_diffs, normalized_lines, remaining_message, same_definition, unified_diff, Applied,
     BlockRef, Decision, KeyDiff, KeyPick, Pair, PairKind, Pick, ReconcileReport, Retired,
+};
+pub use resolve::{
+    Merged, Outcome, PlanApplied, ProbeEvent, ResolveItem, ResolvePlan, Rule, Side, Take,
+    MAX_MERGED,
 };
 pub use uri::ConnectionUri;
 pub use userconfig::{ColorMode, UserConfig, UserDefaults};

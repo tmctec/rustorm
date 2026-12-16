@@ -30,8 +30,14 @@ impl Home {
         self.dir.path()
     }
 
+    /// `rel` under the home, with the platform's separators.
+    fn at(&self, rel: &str) -> PathBuf {
+        rel.split('/')
+            .fold(self.path().to_path_buf(), |p, c| p.join(c))
+    }
+
     fn file(&self, name: &str, text: &str) -> PathBuf {
-        let p = self.path().join(name);
+        let p = self.at(name);
         std::fs::write(&p, text).unwrap();
         p
     }
@@ -41,6 +47,7 @@ impl Home {
         for dir in [
             self.path().join("Library/Application Support/rustorm"),
             self.path().join(".config/rustorm"),
+            self.path().join("AppData/rustorm"),
         ] {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("config.toml"), text).unwrap();
@@ -50,11 +57,16 @@ impl Home {
     fn cmd(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rustorm"));
         c.env("HOME", self.path())
+            .env("USERPROFILE", self.path())
+            .env("APPDATA", self.path().join("AppData"))
             .env("XDG_CONFIG_HOME", self.path().join(".config"))
             .env("USER", "travis")
             .env_remove("RUSTORM_CONFIG")
             .env_remove("RUSTORM_ASSUME_TTY")
             .env_remove("NO_COLOR")
+            // No test logs in anywhere: a probe that is not given a stub
+            // cannot start ssh and reports the host unreachable.
+            .env("RUSTORM_SSH", "/nonexistent/rustorm-test-ssh")
             .stdin(Stdio::null());
         c
     }
@@ -446,7 +458,7 @@ fn quiet_backup_and_no_backup() {
     let home = Home::new();
     let config = home.file("config", MOVE_FIXTURE);
     let c = config.to_str().unwrap();
-    let backup = home.path().join("config~");
+    let backup = home.at("config~");
     let out = home.run(&["-q", "-c", c, "set", "vps", "User", "deploy"]);
     assert_eq!((out.status.code(), text(&out)), (Some(0), String::new()));
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), MOVE_FIXTURE);
@@ -554,15 +566,15 @@ fn fixture(name: &str) -> PathBuf {
 #[test]
 fn combine_end_to_end_on_fixtures() {
     let home = Home::new();
-    let base = home.path().join(".ssh/config");
-    let second = home.path().join(".ssh/legacy");
+    let base = home.at(".ssh/config");
+    let second = home.at(".ssh/legacy");
     std::fs::copy(fixture("combine-base"), &base).unwrap();
     std::fs::copy(fixture("combine-legacy"), &second).unwrap();
     let before = std::fs::read_to_string(&base).unwrap();
     let b = base.to_str().unwrap();
     let s = second.to_str().unwrap();
 
-    let out = home.run(&["combine", b, s]);
+    let out = home.run(&["combine", "--on-conflict", "fail", b, s]);
     assert_eq!(out.status.code(), Some(1));
     let e = err(&out);
     assert!(
@@ -576,7 +588,7 @@ fn combine_end_to_end_on_fixtures() {
     assert_eq!(std::fs::read_to_string(&base).unwrap(), before);
     assert!(!base.with_file_name("config~").exists());
 
-    let out = home.run(&["combine", b, s, "--stdout"]);
+    let out = home.run(&["combine", b, s, "--stdout", "--on-conflict", "fail"]);
     assert_eq!(out.status.code(), Some(1), "fail applies to --stdout too");
 
     let out = home.run(&["combine", "--on-conflict", "keep", b, s]);
@@ -632,7 +644,7 @@ fn combine_end_to_end_on_fixtures() {
         "--stdout writes nothing"
     );
 
-    let other = home.path().join("other.conf");
+    let other = home.at("other.conf");
     let out = home.run(&[
         "combine",
         s,
@@ -643,14 +655,14 @@ fn combine_end_to_end_on_fixtures() {
         "keep",
     ]);
     assert_eq!(out.status.code(), Some(0), "{}", err(&out));
-    assert!(other.exists() && !home.path().join("other.conf~").exists());
+    assert!(other.exists() && !home.at("other.conf~").exists());
     assert_eq!(
         std::fs::read_to_string(&base).unwrap(),
         merged,
         "-o leaves the inputs alone"
     );
 
-    let out = home.run(&["combine", b, home.path().join("missing").to_str().unwrap()]);
+    let out = home.run(&["combine", b, home.at("missing").to_str().unwrap()]);
     assert_eq!(out.status.code(), Some(3));
     assert!(
         err(&out).starts_with("error: cannot read "),
@@ -672,7 +684,7 @@ fn combine_end_to_end_on_fixtures() {
 #[test]
 fn add_section_on_an_unsectioned_fixture_then_sections_lists_it_above_the_catch_all() {
     let home = Home::new();
-    let config = home.path().join("config");
+    let config = home.at("config");
     std::fs::copy(fixture("list-flat"), &config).unwrap();
     let c = config.to_str().unwrap();
     let out = home.run(&["--config", c, "add-section", "work"]);
@@ -681,7 +693,7 @@ fn add_section_on_an_unsectioned_fixture_then_sections_lists_it_above_the_catch_
         text(&out),
         "section work added; other created with 3 hosts.\n"
     );
-    assert!(home.path().join("config~").exists());
+    assert!(home.at("config~").exists());
     let out = home.run(&["add-section", "lab", "--config", c]);
     assert_eq!(text(&out), "section lab added.\n");
     let out = home.run(&["--config", c, "sections"]);
@@ -721,7 +733,7 @@ fn workspace_home() -> Home {
         ("includes-ranch", "config.d/ranch"),
         ("includes-lab", "ranch.d/lab"),
     ] {
-        let dest = home.path().join(".ssh").join(rel);
+        let dest = home.at(".ssh").join(rel);
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::copy(fixture(name), dest).unwrap();
     }
@@ -737,11 +749,12 @@ fn snapshot(home: &Home) -> std::collections::BTreeMap<String, Vec<u8>> {
                 walk(&p, base, out);
             } else {
                 let rel = p.strip_prefix(base).unwrap().display().to_string();
+                let rel = rel.replace(std::path::MAIN_SEPARATOR, "/");
                 out.insert(rel, std::fs::read(&p).unwrap());
             }
         }
     }
-    let base = home.path().join(".ssh");
+    let base = home.at(".ssh");
     let mut out = std::collections::BTreeMap::new();
     walk(&base, &base, &mut out);
     out
@@ -763,7 +776,7 @@ fn changed(
 }
 
 fn ssh_text(home: &Home, rel: &str) -> String {
-    std::fs::read_to_string(home.path().join(".ssh").join(rel)).unwrap()
+    std::fs::read_to_string(home.at(".ssh").join(rel)).unwrap()
 }
 
 #[test]
@@ -854,7 +867,7 @@ fn with_section(home: &Home, text: &str, name: &str) -> String {
     assert_eq!(out.status.code(), Some(0), "{}", err(&out));
     let result = std::fs::read_to_string(&scratch).unwrap();
     std::fs::remove_file(&scratch).unwrap();
-    let _ = std::fs::remove_file(home.path().join("scratch.conf~"));
+    let _ = std::fs::remove_file(home.at("scratch.conf~"));
     result
 }
 
@@ -863,7 +876,7 @@ fn inc_9_a_section_in_two_files_is_ambiguous_and_writes_nothing() {
     let home = workspace_home();
     for rel in ["config.d/cypress", "config.d/ranch"] {
         let sectioned = with_section(&home, &ssh_text(&home, rel), "lab");
-        std::fs::write(home.path().join(".ssh").join(rel), sectioned).unwrap();
+        std::fs::write(home.at(".ssh").join(rel), sectioned).unwrap();
     }
     let before = snapshot(&home);
     let out = home.run(&["add", "x", "root@h", "--section", "lab"]);
@@ -942,7 +955,7 @@ fn inc_13_file_resolves_a_bare_name_a_path_and_refuses_an_unknown_name() {
         text(&out)
     );
     // A path, used as given.
-    let ranch = home.path().join(".ssh/config.d/ranch");
+    let ranch = home.at(".ssh/config.d/ranch");
     let out = home.run(&["-f", ranch.to_str().unwrap(), "add", "x2", "root@h"]);
     assert_eq!(out.status.code(), Some(0), "{}", err(&out));
     assert!(ssh_text(&home, "config.d/ranch").contains("Host x2\n"));
@@ -960,7 +973,7 @@ fn inc_13_file_resolves_a_bare_name_a_path_and_refuses_an_unknown_name() {
     let out = home.run(&["dump", "--file", "df-austin"]);
     assert_eq!(
         out.stdout,
-        std::fs::read(home.path().join(".ssh/config.d/df-austin")).unwrap()
+        std::fs::read(home.at(".ssh/config.d/df-austin")).unwrap()
     );
     assert_eq!(
         home.run(&["list", "--file", "cypress"]).status.code(),
@@ -972,13 +985,12 @@ fn inc_13_file_resolves_a_bare_name_a_path_and_refuses_an_unknown_name() {
 fn inc_15_check_reports_the_duplicate_the_backup_and_the_include_in_host_star() {
     let home = workspace_home();
     std::fs::write(
-        home.path().join(".ssh/config"),
+        home.at(".ssh/config"),
         "Host *\n    ServerAliveInterval 60\n    Include ~/.ssh/config.d/*\n\nHost github\n    HostName github.com\n    User git\n",
     )
     .unwrap();
     std::fs::write(
-        home.path()
-            .join(".ssh/config.d/df-austin.bak.20260628232757"),
+        home.at(".ssh/config.d/df-austin.bak.20260628232757"),
         "Host dcaustin-pfsense\n    HostName 10.20.0.1\n    User admin\n",
     )
     .unwrap();
@@ -1014,20 +1026,28 @@ fn inc_16_includes_lists_the_workspace_in_text_and_json() {
 5 files, 8 hosts.
 "
     );
-    let ssh = home.path().join(".ssh").display().to_string();
+    // Each path as a JSON string: Windows separators are escaped in it.
+    let abs = |rel: &str| serde_json::to_string(&home.at(rel)).unwrap();
+    let (config, cypress, df_austin, ranch, lab) = (
+        abs(".ssh/config"),
+        abs(".ssh/config.d/cypress"),
+        abs(".ssh/config.d/df-austin"),
+        abs(".ssh/config.d/ranch"),
+        abs(".ssh/ranch.d/lab"),
+    );
     let out = home.run(&["--json", "includes"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(
         text(&out),
         format!(
-            "[{{\"pattern\":\"~/.ssh/config.d/*\",\"from\":\"{ssh}/config\",\"file\":\"{ssh}/config.d/cypress\",\"hosts\":2,\"nested\":[]}},\
-{{\"pattern\":\"~/.ssh/config.d/*\",\"from\":\"{ssh}/config\",\"file\":\"{ssh}/config.d/df-austin\",\"hosts\":2,\"nested\":[]}},\
-{{\"pattern\":\"~/.ssh/config.d/*\",\"from\":\"{ssh}/config\",\"file\":\"{ssh}/config.d/ranch\",\"hosts\":2,\"nested\":[\
-{{\"pattern\":\"ranch.d/*\",\"from\":\"{ssh}/config.d/ranch\",\"file\":\"{ssh}/ranch.d/lab\",\"hosts\":1,\"nested\":[]}}]}}]\n"
+            "[{{\"pattern\":\"~/.ssh/config.d/*\",\"from\":{config},\"file\":{cypress},\"hosts\":2,\"nested\":[]}},\
+{{\"pattern\":\"~/.ssh/config.d/*\",\"from\":{config},\"file\":{df_austin},\"hosts\":2,\"nested\":[]}},\
+{{\"pattern\":\"~/.ssh/config.d/*\",\"from\":{config},\"file\":{ranch},\"hosts\":2,\"nested\":[\
+{{\"pattern\":\"ranch.d/*\",\"from\":{ranch},\"file\":{lab},\"hosts\":1,\"nested\":[]}}]}}]\n"
         )
     );
     // A root without Include.
-    std::fs::write(home.path().join(".ssh/config"), MOVE_FIXTURE).unwrap();
+    std::fs::write(home.at(".ssh/config"), MOVE_FIXTURE).unwrap();
     let out = home.run(&["includes"]);
     assert_eq!(out.status.code(), Some(0));
     assert_eq!(text(&out), "no Include lines in ~/.ssh/config\n");
@@ -1038,13 +1058,11 @@ fn inc_16_includes_lists_the_workspace_in_text_and_json() {
 fn inc_17_every_json_row_carries_its_file() {
     let home = workspace_home();
     std::fs::write(
-        home.path()
-            .join(".ssh/config.d/df-austin.bak.20260628232757"),
+        home.at(".ssh/config.d/df-austin.bak.20260628232757"),
         "Host dcaustin-pfsense\n    HostName 10.20.0.1\n",
     )
     .unwrap();
-    let ssh = home.path().join(".ssh");
-    let abs = |rel: &str| ssh.join(rel).display().to_string();
+    let abs = |rel: &str| home.at(&format!(".ssh/{rel}")).display().to_string();
     let json = |args: &[&str]| -> serde_json::Value {
         let out = home.run(args);
         serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{args:?}: {e}"))
@@ -1090,7 +1108,7 @@ fn reconcile_home() -> Home {
         ("reconcile-cypress", "config.d/cypress"),
         ("reconcile-cypress-bak", "config.d/cypress.bak"),
     ] {
-        let dest = home.path().join(".ssh").join(rel);
+        let dest = home.at(".ssh").join(rel);
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::copy(fixture(name), dest).unwrap();
     }
@@ -1121,98 +1139,123 @@ fn answered(home: &Home, args: &[&str], answers: &str) -> Output {
 const CYPRESS_TOOK_COPY: &str =
     "cypressPro: took the copy from ~/.ssh/config.d/cypress.bak into ~/.ssh/config.d/cypress.\n";
 
-// rcl-1: on a terminal, c takes the copy and l keeps the live block; side by side, live left
+const AUTO_LINES: &str = "cypressPro-ext: identical: keeps ~/.ssh/config.d/cypress, drops ~/.ssh/config.d/cypress.bak.\n\
+lab-1: metadata only: keeps the definition with metadata in ~/.ssh/config.d/cypress, drops ~/.ssh/config.d/cypress.bak.\n";
+
+// rcl-1: --review on a terminal asks only about the host that needs you; c takes the copy, l keeps live
 #[test]
 fn rcl_1_prompt_copy_and_live() {
     let home = reconcile_home();
-    let out = answered(&home, &["reconcile"], "c\nl\n");
+    let out = answered(&home, &["reconcile", "--review", "--no-probe"], "c\n");
     assert_eq!(out.status.code(), Some(0), "{}", err(&out));
     assert_eq!(
         text(&out),
-        format!("{CYPRESS_TOOK_COPY}lab-1: kept ~/.ssh/config.d/cypress.\nno conflicts remain.\n")
+        format!("cypressPro: your choice: keeps ~/.ssh/config.d/cypress.bak.\n{AUTO_LINES}2 resolved automatically, 1 by your choice, 0 need you.\n")
     );
     let e = err(&out);
     assert!(
-        e.starts_with("2 conflicts, 1 identical, 0 orphans across 2 files\n"),
+        e.starts_with("cypressPro: need you: HostName differs; not probed.\n"),
         "{e}"
     );
     assert!(
-        e.contains("~/.ssh/config.d/cypress (live) | ~/.ssh/config.d/cypress.bak (copy)\n"),
+        e.contains("[1] ~/.ssh/config.d/cypress:1\nHost cypressPro\n    HostName 10.10.0.2\n"),
         "{e}"
     );
     assert!(
-        e.contains("    HostName 10.10.0.2         |     HostName 10.10.0.9\n"),
+        e.contains("[2] ~/.ssh/config.d/cypress.bak:1\nHost cypressPro\n    HostName 10.10.0.9\n"),
         "{e}"
     );
     assert!(
         e.contains("cypressPro: [l]ive / [c]opy / [k]eys / [s]kip / [q]uit? "),
         "{e}"
     );
+    assert_eq!(
+        e.matches("[q]uit? ").count(),
+        1,
+        "only the host that needs you is asked: {e}"
+    );
+    let cypress = ssh_text(&home, "config.d/cypress");
     assert!(
-        ssh_text(&home, "config.d/cypress").contains("Host cypressPro\n    HostName 10.10.0.9\n")
+        cypress.contains("Host cypressPro\n    HostName 10.10.0.9\n"),
+        "{cypress}"
     );
     assert!(
-        ssh_text(&home, "config.d/cypress").contains("# location: Austin DC, rack 4\nHost lab-1\n")
+        cypress.contains("# location: Austin DC, rack 4\nHost lab-1\n"),
+        "{cypress}"
     );
+    assert_eq!(
+        ssh_text(&home, "config.d/cypress.bak"),
+        "Host printer\n    HostName 192.168.1.20\n"
+    );
+    // l keeps the live definition.
+    let home = reconcile_home();
+    let out = answered(&home, &["reconcile", "--review", "--no-probe"], "l\n");
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    assert!(text(&out).starts_with("cypressPro: your choice: keeps ~/.ssh/config.d/cypress.\n"));
+    assert!(ssh_text(&home, "config.d/cypress").contains("HostName 10.10.0.2\n"));
 }
 
-// rcl-2: s skips, q stops; nothing is written and the remaining conflicts exit 1
+// rcl-2: under --review, s skips and q stops; the skipped host stays as it is and exits 1
 #[test]
 fn rcl_2_prompt_skip_quit_and_end_of_input() {
-    let home = reconcile_home();
-    let before = snapshot(&home);
-    for answers in ["s\nq\n", "q\n", "", "x\ns\ns\n"] {
-        let out = answered(&home, &["reconcile"], answers);
+    for answers in ["s\n", "q\n", "", "x\ns\n"] {
+        let home = reconcile_home();
+        let cypress = ssh_text(&home, "config.d/cypress");
+        let out = answered(&home, &["reconcile", "--review", "--no-probe"], answers);
         assert_eq!(out.status.code(), Some(1), "{answers:?}: {}", err(&out));
-        assert_eq!(text(&out), "2 conflicts remain.\n", "{answers:?}");
+        assert_eq!(
+            text(&out),
+            format!("{AUTO_LINES}cypressPro: need you: HostName differs; not probed.\n2 resolved automatically, 1 need you.\n"),
+            "{answers:?}"
+        );
+        assert!(ssh_text(&home, "config.d/cypress").starts_with(&cypress[..40]));
+        assert!(ssh_text(&home, "config.d/cypress.bak")
+            .contains("Host cypressPro\n    HostName 10.10.0.9\n"));
     }
-    assert!(changed(&before, &snapshot(&home)).is_empty());
 }
 
-// rcl-3: k asks once per differing key and builds the result from the picks
+// rcl-3: under --review, k asks once per differing key and builds the result from the picks
 #[test]
 fn rcl_3_prompt_keys_per_key() {
     let home = reconcile_home();
-    let out = answered(&home, &["resolve"], "k\nc\nk\nc\n");
+    let out = answered(&home, &["resolve", "--review", "--no-probe"], "k\nc\n");
     assert_eq!(out.status.code(), Some(0), "{}", err(&out));
     assert_eq!(
         text(&out),
-        "cypressPro: took HostName from ~/.ssh/config.d/cypress.bak into ~/.ssh/config.d/cypress.\n\
-lab-1: took location from ~/.ssh/config.d/cypress.bak into ~/.ssh/config.d/cypress.\n\
-no conflicts remain.\n"
+        format!("cypressPro: your choice: HostName from ~/.ssh/config.d/cypress.bak, the rest from ~/.ssh/config.d/cypress.\n{AUTO_LINES}2 resolved automatically, 1 by your choice, 0 need you.\n")
     );
     let e = err(&out);
     assert!(
         e.contains("  HostName: 10.10.0.2 (live) / 10.10.0.9 (copy)  [l]ive / [c]opy? "),
         "{e}"
     );
-    assert!(
-        e.contains("  location: Austin DC, rack 4 (live) / (unset) (copy)  [l]ive / [c]opy? "),
-        "{e}"
-    );
     let cypress = ssh_text(&home, "config.d/cypress");
     assert!(cypress.contains("HostName 10.10.0.9"), "{cypress}");
-    assert!(!cypress.contains("# location:"), "{cypress}");
     // Every key kept live is a plain keep.
     let home = reconcile_home();
-    let out = answered(&home, &["reconcile"], "k\nl\ns\n");
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        text(&out),
-        "cypressPro: kept ~/.ssh/config.d/cypress.\n1 conflict remains.\n"
+    let out = answered(&home, &["reconcile", "--review", "--no-probe"], "k\nl\n");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        text(&out).starts_with("cypressPro: your choice: keeps ~/.ssh/config.d/cypress.\n"),
+        "{}",
+        text(&out)
     );
 }
 
-// rcl-4: with FILE, an orphan asks [a]dd / [s]kip / [q]uit and a adds it to the root
+// rcl-4: --review with FILE asks [a]dd / [s]kip / [q]uit for an orphan and a adds it to the root
 #[test]
 fn rcl_4_prompt_adds_an_orphan() {
     let home = reconcile_home();
-    let out = answered(&home, &["reconcile", "cypress.bak"], "l\nl\na\n");
+    let out = answered(
+        &home,
+        &["reconcile", "cypress.bak", "--review", "--no-probe"],
+        "l\na\n",
+    );
     assert_eq!(out.status.code(), Some(0), "{}", err(&out));
     assert_eq!(
         text(&out),
-        "cypressPro: kept ~/.ssh/config.d/cypress.\nlab-1: kept ~/.ssh/config.d/cypress.\n\
-printer added to ~/.ssh/config from ~/.ssh/config.d/cypress.bak.\nno conflicts remain.\n"
+        format!("cypressPro: your choice: keeps ~/.ssh/config.d/cypress.\n{AUTO_LINES}\
+printer added to ~/.ssh/config from ~/.ssh/config.d/cypress.bak.\n2 resolved automatically, 1 by your choice, 0 need you.\n")
     );
     assert!(err(&out).contains("printer: [a]dd / [s]kip / [q]uit? "));
     assert!(ssh_text(&home, "config").contains("Host printer\n    HostName 192.168.1.20\n"));
@@ -1235,8 +1278,8 @@ fn rcl_5_take_copy_and_keep_live() {
         text(&out),
         format!("{CYPRESS_TOOK_COPY}lab-1: kept ~/.ssh/config.d/cypress.\nno conflicts remain.\n")
     );
-    assert!(home.path().join(".ssh/config.d/.cypress~").exists());
-    assert!(!home.path().join(".ssh/config.d/.cypress.bak~").exists());
+    assert!(home.at(".ssh/config.d/.cypress~").exists());
+    assert!(!home.at(".ssh/config.d/.cypress.bak~").exists());
     let home = reconcile_home();
     let out = home.run(&[
         "reconcile",
@@ -1326,12 +1369,12 @@ fn rcl_8_add_into_root_or_file() {
     );
 }
 
-// rcl-9: --json prints the report object and applies nothing
+// rcl-9: --list --json prints the report object and applies nothing
 #[test]
 fn rcl_9_json_shape() {
     let home = reconcile_home();
     let before = snapshot(&home);
-    let out = home.run(&["--json", "reconcile", "cypress.bak"]);
+    let out = home.run(&["--json", "reconcile", "cypress.bak", "--list"]);
     assert_eq!(out.status.code(), Some(1), "{}", err(&out));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(
@@ -1360,13 +1403,13 @@ fn rcl_9_json_shape() {
     let mut got = keys.clone();
     got.sort_unstable();
     assert_eq!(got, want);
-    let ssh = home.path().join(".ssh");
+    let ssh = home.at(".ssh");
     let first = &items[0];
     assert_eq!(first["name"], "cypressPro");
     assert_eq!(first["kind"], "conflict");
     assert_eq!(
         first["live"]["file"],
-        ssh.join("config.d/cypress").display().to_string()
+        ssh.join("config.d").join("cypress").display().to_string()
     );
     assert_eq!(first["live"]["line"], 1);
     assert!(first["live"]["section"].is_null());
@@ -1453,8 +1496,17 @@ fn rcl_11_listing_exit_status() {
     let listed = home.run(&["reconcile", "--list"]);
     assert_eq!(listed.status.code(), Some(1));
     assert!(text(&listed).starts_with("2 conflicts, 1 identical, 0 orphans across 2 files\n--- "));
-    // Off a terminal without a decision, reconcile lists.
-    assert_eq!(text(&home.run(&["reconcile"])), text(&listed));
+    // Without a decision, reconcile prints the automatic plan and writes
+    // nothing.
+    let before = snapshot(&home);
+    let plan = home.run(&["reconcile", "--no-probe"]);
+    assert_eq!(plan.status.code(), Some(1));
+    assert!(
+        text(&plan).ends_with("2 resolved automatically, 1 need you.\n"),
+        "{}",
+        text(&plan)
+    );
+    assert!(changed(&before, &snapshot(&home)).is_empty());
     let out = home.run(&["reconcile", "--take-copy", "cypressPro"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out).ends_with("1 conflict remains.\n"));
@@ -1502,9 +1554,9 @@ fn rcl_12_retire_refused_then_allowed() {
 printer: left out; it stays in ~/.ssh/config.d/cypress.bak.\nno conflicts remain.\n\
 ~/.ssh/config.d/cypress.bak retired to ~/.ssh/retired/cypress.bak.\n"
     );
-    let retired = home.path().join(".ssh/retired");
+    let retired = home.at(".ssh/retired");
     assert!(retired.join("cypress.bak").is_file());
-    assert!(!home.path().join(".ssh/config.d/cypress.bak").exists());
+    assert!(!home.at(".ssh/config.d/cypress.bak").exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1518,7 +1570,7 @@ printer: left out; it stays in ~/.ssh/config.d/cypress.bak.\nno conflicts remain
     // A second copy under the same name gets .1.
     std::fs::copy(
         fixture("reconcile-cypress"),
-        home.path().join(".ssh/config.d/cypress.bak"),
+        home.at(".ssh/config.d/cypress.bak"),
     )
     .unwrap();
     let out = home.run(&["reconcile", "cypress.bak", "--retire"]);
@@ -1546,7 +1598,7 @@ fn rcl_13_prompt_then_retire() {
         text(&out)
     );
     assert!(ssh_text(&home, "config").contains("Host printer\n"));
-    assert!(home.path().join(".ssh/retired/cypress.bak").is_file());
+    assert!(home.at(".ssh/retired/cypress.bak").is_file());
 }
 
 // ----- cleanup (docs/cli.md "cleanup") and combine --keep/--replace/--retire:
@@ -1561,7 +1613,7 @@ fn cleanup_home() -> Home {
         ("cleanup-vps", "config.d/vps"),
         ("cleanup-vps-bak", "config.d/vps.bak"),
     ] {
-        let dest = home.path().join(".ssh").join(rel);
+        let dest = home.at(".ssh").join(rel);
         std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
         std::fs::copy(fixture(name), dest).unwrap();
     }
@@ -1633,7 +1685,7 @@ fn cleanup_prompt_applies_and_folds() {
         ssh_text(&home, "config"),
         "Include ~/.ssh/config.d/*\n\nHost nas\n    HostName 192.168.1.10\n    User travis\n\nHost web web-prod\n    HostName web.example.com\n    User deploy\n\nHost *\n    ServerAliveInterval 30\n"
     );
-    assert!(home.path().join(".ssh/config~").exists());
+    assert!(home.at(".ssh/config~").exists());
 }
 
 // cleanup on a terminal: s skips, q and end of input stop; nothing written
@@ -1679,7 +1731,7 @@ fn cleanup_json_shape() {
     let live = &v["findings"][0]["definitions"][0];
     assert_eq!(
         live["file"],
-        home.path().join(".ssh/config.d/vps").display().to_string()
+        home.at(".ssh/config.d/vps").display().to_string()
     );
     assert_eq!(live["status"], serde_json::Value::Null);
     assert_eq!(v["findings"][2]["recommendation"]["action"], "fold");
@@ -1703,7 +1755,7 @@ fn combine_per_host_flags_and_json_retire() {
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(err(&out), "error: x is decided twice.\n");
     let root = home.file(".ssh/config", "Include config.d/*\n");
-    std::fs::create_dir_all(home.path().join(".ssh/config.d")).unwrap();
+    std::fs::create_dir_all(home.at(".ssh/config.d")).unwrap();
     let inc = home.file(".ssh/config.d/extra", "Host e\n    HostName e\n");
     let out = home.run(&[
         "--json",
@@ -1717,7 +1769,7 @@ fn combine_per_host_flags_and_json_retire() {
     assert_eq!(v["retired"][0]["from"], inc.display().to_string());
     assert_eq!(
         v["retired"][0]["to"],
-        home.path().join(".ssh/retired/extra").display().to_string()
+        home.at(".ssh/retired/extra").display().to_string()
     );
     assert!(!inc.exists());
 }
@@ -1734,5 +1786,887 @@ fn completion_lists_cleanup() {
     assert!(
         zsh.contains("--fold=[") && zsh.contains(":HOST:_rustorm_hosts'"),
         "zsh host flags"
+    );
+}
+
+// ----- automatic resolution (docs/cli.md D39–D41): reconcile, cleanup and
+// combine decide every duplicate set they can and leave only the rest -----
+
+/// An ssh for the probes: it logs each call to `~/ssh.log`, refuses a login
+/// whose temp config says `User admin`, sleeps 30 s when `~/slow` exists,
+/// and never connects anywhere.
+#[cfg(unix)]
+const AUTO_SSH: (&str, &str) = ("bin/ssh", "#!/bin/sh\necho \"$@\" >> \"$HOME/ssh.log\"\nif [ -e \"$HOME/slow\" ]; then sleep 30; fi\nif grep -q 'User admin' \"$2\"; then echo \"$7: Permission denied (publickey).\" >&2; exit 255; fi\nexit 0\n");
+#[cfg(windows)]
+const AUTO_SSH: (&str, &str) = ("bin/ssh.cmd", "@echo off\r\n:log\r\n2>nul (>>\"%HOME%\\ssh.log\" echo %~1 %~2 %~3 %~4 %~5 %~6 %~7 %~8) || goto log\r\nif exist \"%HOME%\\slow\" ping -n 30 127.0.0.1 >nul\r\nfindstr /C:\"User admin\" \"%~2\" >nul || exit 0\r\n>&2 echo %~7: Permission denied (publickey).\r\nexit 255\r\n");
+
+/// `~/.ssh/config` including `config.d/*`: `alma` in `a` without metadata
+/// and in `b` with `# privateKeyLocation: keepassxc` (identical directives),
+/// `web` identical in `a` and `a.bak`, `vps` with `User admin` in `a` and
+/// `User travis` in `b`.
+fn auto_home() -> (Home, PathBuf) {
+    let home = Home::new();
+    let ssh = home.at(".ssh");
+    std::fs::create_dir_all(ssh.join("config.d")).unwrap();
+    std::fs::write(
+        ssh.join("config"),
+        "Include ~/.ssh/config.d/*\n\nHost *\n    ServerAliveInterval 30\n",
+    )
+    .unwrap();
+    let alma = "Host alma\n    HostName 10.0.0.7\n    User travis\n    ProxyJump jump\n";
+    std::fs::write(
+        ssh.join("config.d").join("a"),
+        format!("Host jump\n    HostName 10.0.0.1\n\n{alma}\nHost vps\n    HostName vps.example.com\n    User admin\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        ssh.join("config.d").join("a.bak.20260628"),
+        "Host web\n    HostName web.example.com\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ssh.join("config.d").join("b"),
+        format!("# privateKeyLocation: keepassxc\n{alma}\nHost vps\n    HostName vps.example.com\n    User travis\n\nHost web\n    hostname  web.example.com\n"),
+    )
+    .unwrap();
+    let stub = home.at(AUTO_SSH.0);
+    std::fs::create_dir_all(stub.parent().unwrap()).unwrap();
+    std::fs::write(&stub, AUTO_SSH.1).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    (home, stub)
+}
+
+fn auto_run(home: &Home, stub: &Path, args: &[&str]) -> Output {
+    home.cmd()
+        .env("RUSTORM_SSH", stub)
+        .args(args)
+        .output()
+        .expect("run rustorm")
+}
+
+/// Every file under `~/.ssh` with its bytes and modification time.
+fn ssh_state(home: &Home) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+    let mut out = Vec::new();
+    let mut stack = vec![home.at(".ssh")];
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let m = std::fs::metadata(&p).unwrap().modified().unwrap();
+                out.push((p.clone(), std::fs::read(&p).unwrap(), m));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+// TESTMASTER: id=auto-9 tier=? parallel=no
+#[test]
+fn auto_9_no_probe_makes_no_connection_and_leaves_contradictions_for_you() {
+    let (home, stub) = auto_home();
+    let out = auto_run(&home, &stub, &["reconcile", "--no-probe"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    assert_eq!(
+        text(&out),
+        "alma: metadata only: keeps the definition with metadata in ~/.ssh/config.d/b, drops ~/.ssh/config.d/a.\n\
+vps: need you: User differs; not probed.\n\
+web: identical: keeps ~/.ssh/config.d/b, drops ~/.ssh/config.d/a.bak.20260628.\n\
+2 resolved automatically, 1 need you.\n"
+    );
+    assert!(!home.at("ssh.log").exists(), "--no-probe ran ssh");
+    for args in [
+        &["cleanup", "--no-probe"][..],
+        &["combine", "--no-probe", "--stdout", "x", "y"],
+    ] {
+        let _ = auto_run(&home, &stub, args);
+    }
+    assert!(!home.at("ssh.log").exists(), "--no-probe ran ssh");
+}
+
+// TESTMASTER: id=auto-10 tier=? parallel=no
+#[test]
+fn auto_10_interrupt_mid_probe_writes_nothing() {
+    let (home, stub) = auto_home();
+    std::fs::write(home.at("slow"), "").unwrap();
+    let before = ssh_state(&home);
+    let mut child = home
+        .cmd()
+        .env("RUSTORM_SSH", &stub)
+        .args(["reconcile", "--apply"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Wait until a probe is running, then interrupt.
+    let log = home.at("ssh.log");
+    let start = std::time::Instant::now();
+    while !log.exists() && start.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(log.exists(), "no probe started");
+    #[cfg(unix)]
+    {
+        let kill = Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(kill.success());
+    }
+    // Windows has no signal to send one process; end it outright.
+    #[cfg(windows)]
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    assert_eq!(
+        ssh_state(&home),
+        before,
+        "an interrupted probe wrote something"
+    );
+}
+
+// TESTMASTER: id=auto-11 tier=? parallel=no
+#[test]
+fn auto_11_plan_changes_nothing_and_apply_writes_everything_after_backups() {
+    let (home, stub) = auto_home();
+    let before = ssh_state(&home);
+    let out = auto_run(&home, &stub, &["reconcile"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    let plan = text(&out);
+    assert!(
+        plan.contains("vps: only this one logs in: keeps ~/.ssh/config.d/b (~/.ssh/config.d/a: auth failure).\n"),
+        "{plan}"
+    );
+    assert!(
+        plan.ends_with("3 resolved automatically, 0 need you.\n"),
+        "{plan}"
+    );
+    assert_eq!(ssh_state(&home), before, "the plan wrote something");
+    let out = auto_run(&home, &stub, &["cleanup"]);
+    assert!(
+        text(&out).contains("resolved automatically"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(
+        ssh_state(&home),
+        before,
+        "cleanup without --apply wrote something"
+    );
+
+    let out = auto_run(&home, &stub, &["reconcile", "--apply"]);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    let t = text(&out);
+    assert!(
+        t.ends_with("3 resolved automatically, 0 need you.\n"),
+        "{t}"
+    );
+    let ssh = home.at(".ssh");
+    let a = std::fs::read_to_string(ssh.join("config.d").join("a")).unwrap();
+    assert!(
+        a.contains("# privateKeyLocation: keepassxc\nHost alma\n") && a.contains("User travis\n"),
+        "{a}"
+    );
+    assert!(!a.contains("User admin"), "{a}");
+    assert_eq!(
+        std::fs::read_to_string(ssh.join("config.d").join("b")).unwrap(),
+        "Host web\n    hostname  web.example.com\n"
+    );
+    // Each changed file was backed up first.
+    let backups = [".a~", ".b~"];
+    for b in backups {
+        assert!(ssh.join("config.d").join(b).is_file(), "no backup {b}");
+    }
+    // Nothing is left: the listing shows no pair.
+    let out = auto_run(&home, &stub, &["reconcile", "--list"]);
+    assert_eq!(
+        text(&out),
+        "0 conflicts, 0 identical, 0 orphans across 0 files\n"
+    );
+    // --json carries each rule and reason.
+    let (home, stub) = auto_home();
+    let out = auto_run(&home, &stub, &["--json", "reconcile", "--no-probe"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (v["resolved"].as_u64(), v["need_you"].as_u64()),
+        (Some(2), Some(1))
+    );
+    let rules: Vec<&str> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["rule"].as_str().unwrap())
+        .collect();
+    assert_eq!(rules, ["metadata_only", "not_probed", "identical"]);
+    assert!(v["items"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("metadata only"));
+    assert_eq!(v["items"][1]["outcome"], "need_you");
+}
+
+// TESTMASTER: id=auto-12 tier=? parallel=no
+#[test]
+fn auto_12_combine_resolves_conflicts_instead_of_refusing() {
+    let home = Home::new();
+    let base = home.at(".ssh/config");
+    let second = home.at(".ssh/legacy");
+    std::fs::copy(fixture("combine-base"), &base).unwrap();
+    std::fs::copy(fixture("combine-legacy"), &second).unwrap();
+    let (_stub_home, stub) = auto_home();
+    let (b, s) = (base.to_str().unwrap(), second.to_str().unwrap());
+    let out = auto_run(&home, &stub, &["combine", b, s]);
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    let t = text(&out);
+    assert!(
+        t.contains(
+            "vps: only this one logs in: keeps ~/.ssh/config (~/.ssh/legacy: auth failure).\n"
+        ),
+        "{t}"
+    );
+    assert!(
+        t.contains("nas: rustorm-maintained: 2 log in; keeps ~/.ssh/config"),
+        "{t}"
+    );
+    assert!(
+        t.ends_with("2 conflicts (2 resolved automatically, 0 need you).\n"),
+        "{t}"
+    );
+    let merged = std::fs::read_to_string(&base).unwrap();
+    assert!(merged.contains("Host printer\n"), "{merged}");
+    assert!(base.with_file_name("config~").is_file());
+    // Without probing the contradictions need you and nothing is written.
+    std::fs::copy(fixture("combine-base"), &base).unwrap();
+    let before = std::fs::read_to_string(&base).unwrap();
+    let out = auto_run(&home, &stub, &["combine", b, s, "--no-probe"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        err(&out),
+        "error: 2 conflicts need you; nothing written. Name them with --keep or --replace.\n  \
+nas: need you: HostName differs; not probed\n  vps: need you: HostName and User differ; not probed\n"
+    );
+    assert_eq!(std::fs::read_to_string(&base).unwrap(), before);
+    // A host you name wins and is not probed.
+    let out = auto_run(
+        &home,
+        &stub,
+        &[
+            "combine",
+            b,
+            s,
+            "--no-probe",
+            "--keep",
+            "vps",
+            "--replace",
+            "nas",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    assert!(std::fs::read_to_string(&base)
+        .unwrap()
+        .contains("nas.local"));
+}
+
+// TESTMASTER: id=auto-17 tier=? parallel=no
+#[test]
+fn auto_17_apply_retires_a_backup_named_copy_once_resolved() {
+    let (home, stub) = auto_home();
+    let out = auto_run(&home, &stub, &["reconcile", "--apply", "--no-probe"]);
+    assert_eq!(out.status.code(), Some(1), "{}", err(&out));
+    let t = text(&out);
+    assert!(
+        t.contains("~/.ssh/config.d/a.bak.20260628 retired to ~/.ssh/retired/a.bak.20260628.\n"),
+        "{t}"
+    );
+    assert!(
+        t.ends_with(
+            "vps: need you: User differs; not probed.\n2 resolved automatically, 1 need you.\n"
+        ),
+        "{t}"
+    );
+    let ssh = home.at(".ssh");
+    assert!(!ssh.join("config.d").join("a.bak.20260628").exists());
+    assert_eq!(
+        std::fs::read_to_string(ssh.join("retired").join("a.bak.20260628")).unwrap(),
+        "Host web\n    HostName web.example.com\n",
+        "the retired file is moved, never deleted"
+    );
+    // A second listing shows only what needs you.
+    let out = auto_run(&home, &stub, &["reconcile", "--list"]);
+    assert!(
+        text(&out).starts_with("1 conflict, 0 identical, 0 orphans across 2 files\n"),
+        "{}",
+        text(&out)
+    );
+}
+
+// ----- rpc (docs/cli.md D38, "rpc"): JSON lines on stdin and stdout -----
+
+/// Runs `rustorm rpc` in `home` with `lines` on stdin; returns each output
+/// line as JSON and the exit status.
+fn rpc_session(home: &Home, ssh: Option<&Path>, lines: &[&str]) -> (Vec<serde_json::Value>, i32) {
+    use std::io::Write;
+    let mut cmd = home.cmd();
+    if let Some(ssh) = ssh {
+        cmd.env("RUSTORM_SSH", ssh);
+    }
+    let mut child = cmd
+        .arg("rpc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        for l in lines {
+            writeln!(input, "{l}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    let values = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}")))
+        .collect();
+    (values, out.status.code().unwrap())
+}
+
+const HELLO: &str = r#"{"id":0,"method":"hello","params":{"protocol":1}}"#;
+
+/// Two homes holding the same files: one for rpc, one for the commands.
+fn twin_homes(files: &[(&str, &str)]) -> (Home, Home) {
+    let mk = || {
+        let h = Home::new();
+        for (rel, text) in files {
+            let p = h.at(".ssh").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        h
+    };
+    (mk(), mk())
+}
+
+// TESTMASTER: id=tft-1 tier=? parallel=no
+#[test]
+fn rpc_tft_1_every_core_operation_answers_one_line_and_writes_the_cli_bytes() {
+    let base = std::fs::read_to_string(fixture("sections")).unwrap();
+    let (r, c) = twin_homes(&[("config", &base)]);
+    let lines = [
+        HELLO,
+        r#"{"id":1,"method":"rows"}"#,
+        r#"{"id":2,"method":"set","params":{"name":"vps","pairs":["User","deploy2","Port","2200"]}}"#,
+        r#"{"id":3,"method":"unset","params":{"name":"vps","keys":["Port"]}}"#,
+        r#"{"id":4,"method":"add","params":{"name":"newbox","uri":"admin@10.0.0.9:2201","options":["ForwardAgent=yes"]}}"#,
+        r#"{"id":5,"method":"edit","params":{"name":"newbox","uri":"root@10.0.0.10"}}"#,
+        r#"{"id":6,"method":"clone","params":{"name":"newbox","new_name":"newbox2"}}"#,
+        r#"{"id":7,"method":"alias","params":{"name":"newbox2","aliases":["nb2"]}}"#,
+        r#"{"id":8,"method":"unalias","params":{"aliases":["nb2"]}}"#,
+        r#"{"id":9,"method":"add_section","params":{"name":"lab"}}"#,
+        r#"{"id":10,"method":"move","params":{"name":"newbox2","section":"lab"}}"#,
+        r#"{"id":11,"method":"rename_section","params":{"old":"lab","new":"bench"}}"#,
+        r#"{"id":12,"method":"set","params":{"name":"newbox","pairs":["note","staging box"],"tags":["prod"]}}"#,
+        r#"{"id":13,"method":"apply_settings","params":{"name":"newbox","changes":[{"key":"user","values":["ops"]}]}}"#,
+        r#"{"id":14,"method":"delete","params":{"names":["newbox2"]}}"#,
+        r#"{"id":15,"method":"sections"}"#,
+        r#"{"id":16,"method":"show","params":{"names":["newbox"]}}"#,
+        r#"{"id":17,"method":"settings","params":{"name":"newbox"}}"#,
+        r#"{"id":18,"method":"check"}"#,
+        r#"{"id":19,"method":"files"}"#,
+        r#"{"id":20,"method":"dump"}"#,
+    ];
+    let (out, code) = rpc_session(&r, None, &lines);
+    assert_eq!(code, 0);
+    assert_eq!(out.len(), lines.len(), "one line per request: {out:?}");
+    for (i, v) in out.iter().enumerate() {
+        assert_eq!(v["id"], i, "{v}");
+        assert!(v.get("result").is_some(), "{v}");
+    }
+    for args in [
+        &["set", "vps", "User", "deploy2", "Port", "2200"][..],
+        &["unset", "vps", "Port"],
+        &[
+            "add",
+            "newbox",
+            "admin@10.0.0.9:2201",
+            "-o",
+            "ForwardAgent=yes",
+        ],
+        &["edit", "newbox", "root@10.0.0.10"],
+        &["clone", "newbox", "newbox2"],
+        &["alias", "newbox2", "nb2"],
+        &["unalias", "nb2"],
+        &["add-section", "lab"],
+        &["move", "newbox2", "--section", "lab"],
+        &["rename-section", "lab", "bench"],
+        &["set", "newbox", "note", "staging box", "--tag", "prod"],
+        &["set", "newbox", "User", "ops"],
+        &["delete", "newbox2"],
+    ] {
+        let o = c.run(args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {}", err(&o));
+    }
+    assert_eq!(
+        snapshot(&r),
+        snapshot(&c),
+        "rpc and the CLI wrote different bytes"
+    );
+    // Reads equal the core API's.
+    let ws = rustorm_core::Workspace::load_with_home(r.at(".ssh/config"), Some(r.path())).unwrap();
+    let names: Vec<String> = ws
+        .list(&rustorm_core::Env {
+            user: Some("travis".into()),
+            home: None,
+        })
+        .into_iter()
+        .map(|w| w.row.name)
+        .collect();
+    let rows = out[1]["result"].as_array().unwrap();
+    assert_eq!(
+        rows.len() + 1,
+        names.len(),
+        "rows ran before add, so one fewer"
+    );
+    assert_eq!(
+        out[15]["result"],
+        serde_json::to_value(ws.sections()).unwrap()
+    );
+    assert_eq!(out[20]["result"]["text"], ws.root().config.render());
+    assert!(out[17]["result"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["key"] == "User" && r["value"] == "ops"));
+    let list = text(&c.run(&["--json", "show", "newbox"]));
+    assert!(list.contains("\"name\":\"newbox\""), "{list}");
+
+    // save_text writes the editor buffer as the file, after a backup.
+    let (out, _) = rpc_session(
+        &r,
+        None,
+        &[
+            HELLO,
+            r#"{"id":1,"method":"save_text","params":{"file":"config","text":"Host only\n    HostName only\n"}}"#,
+        ],
+    );
+    assert!(out[1].get("result").is_some(), "{}", out[1]);
+    assert_eq!(ssh_text(&r, "config"), "Host only\n    HostName only\n");
+    assert!(r.at(".ssh/config~").is_file());
+}
+
+// TESTMASTER: id=tft-1 tier=? parallel=no
+#[test]
+fn rpc_tft_1_reconcile_cleanup_and_combine_match_the_cli() {
+    let (_stub_home, stub) = auto_home();
+    let ssh_files = |h: &Home| {
+        for (name, rel) in [
+            ("reconcile-root", "config"),
+            ("reconcile-cypress", "config.d/cypress"),
+            ("reconcile-cypress-bak", "config.d/cypress.bak"),
+        ] {
+            let dest = h.at(".ssh").join(rel);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(name), dest).unwrap();
+        }
+    };
+    let (r, c) = (Home::new(), Home::new());
+    ssh_files(&r);
+    ssh_files(&c);
+    let (out, _) = rpc_session(
+        &r,
+        Some(&stub),
+        &[
+            HELLO,
+            r#"{"id":1,"method":"reconcile","params":{"probe":true}}"#,
+            r#"{"id":2,"method":"reconcile_apply","params":{"plan_id":1}}"#,
+        ],
+    );
+    let plan_text = out
+        .iter()
+        .find(|v| v["id"] == 1 && v.get("result").is_some())
+        .unwrap()["result"]["text"]
+        .clone();
+    let cli = auto_run(&c, &stub, &["reconcile"]);
+    assert_eq!(plan_text, text(&cli));
+    let o = auto_run(&c, &stub, &["reconcile", "--apply"]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        out.last().unwrap().get("result").is_some(),
+        "{}",
+        out.last().unwrap()
+    );
+    assert_eq!(snapshot(&r), snapshot(&c), "reconcile --apply differs");
+
+    // Cleanup without a probe, then apply.
+    let (r, c) = (Home::new(), Home::new());
+    for h in [&r, &c] {
+        for (name, rel) in [
+            ("cleanup-root", "config"),
+            ("cleanup-vps", "config.d/vps"),
+            ("cleanup-vps-bak", "config.d/vps.bak"),
+        ] {
+            let dest = h.at(".ssh").join(rel);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(fixture(name), dest).unwrap();
+        }
+    }
+    let (out, _) = rpc_session(
+        &r,
+        Some(&stub),
+        &[
+            HELLO,
+            r#"{"id":1,"method":"cleanup","params":{"probe":"auth"}}"#,
+            r#"{"id":2,"method":"cleanup_apply","params":{"report_id":1}}"#,
+        ],
+    );
+    let report = out
+        .iter()
+        .find(|v| v["id"] == 1 && v.get("result").is_some())
+        .unwrap();
+    assert_eq!(
+        report["result"]["text"],
+        text(&auto_run(&c, &stub, &["cleanup", "--auth"]))
+    );
+    assert!(
+        out.iter().any(|v| v["id"] == 1 && v["event"] == "probe"),
+        "no probe events"
+    );
+    let o = auto_run(&c, &stub, &["cleanup", "--auth", "--apply"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert_eq!(snapshot(&r), snapshot(&c), "cleanup --apply differs");
+
+    // Combine preview then commit.
+    let (r, c) = (Home::new(), Home::new());
+    for h in [&r, &c] {
+        std::fs::copy(fixture("combine-base"), h.at(".ssh/config")).unwrap();
+        std::fs::copy(fixture("combine-legacy"), h.at(".ssh/legacy")).unwrap();
+    }
+    let paths = |h: &Home| {
+        (
+            h.at(".ssh/config").display().to_string(),
+            h.at(".ssh/legacy").display().to_string(),
+        )
+    };
+    let preview = serde_json::json!({
+        "id": 1,
+        "method": "combine_preview",
+        "params": {"inputs": paths(&r), "probe": true},
+    })
+    .to_string();
+    let (out, _) = rpc_session(
+        &r,
+        Some(&stub),
+        &[
+            HELLO,
+            &preview,
+            r#"{"id":2,"method":"combine_commit","params":{"preview_id":1}}"#,
+        ],
+    );
+    let commit = out.last().unwrap();
+    assert!(commit.get("result").is_some(), "{commit}");
+    let (b, s) = paths(&c);
+    let o = auto_run(&c, &stub, &["combine", &b, &s]);
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert_eq!(
+        std::fs::read(r.at(".ssh/config")).unwrap(),
+        std::fs::read(c.at(".ssh/config")).unwrap(),
+        "combine differs"
+    );
+}
+
+// TESTMASTER: id=tft-2 tier=? parallel=no
+#[test]
+fn rpc_tft_2_bad_lines_get_a_structured_error_and_the_server_keeps_serving() {
+    let base = std::fs::read_to_string(fixture("set")).unwrap();
+    let (r, _) = twin_homes(&[("config", &base)]);
+    let before = snapshot(&r);
+    let lines = [
+        r#"{"id":1,"method":"rows"}"#,
+        HELLO,
+        "this is not json",
+        r#"{"id":3}"#,
+        r#"{"id":4,"method":"frobnicate"}"#,
+        r#"{"id":5,"method":"set","params":{"name":"vps"}}"#,
+        r#"{"id":6,"method":"set","params":{"name":7,"pairs":["User","x"]}}"#,
+        r#"{"id":7,"method":"set","params":{"name":"nosuch","pairs":["User","x"]}}"#,
+        r#"{"id":8,"method":"reconcile_apply","params":{"plan_id":99}}"#,
+        r#"{"id":9,"method":"rows"}"#,
+    ];
+    let (out, code) = rpc_session(&r, None, &lines);
+    assert_eq!(code, 0);
+    assert_eq!(out.len(), lines.len(), "{out:?}");
+    let kinds: Vec<&str> = out
+        .iter()
+        .map(|v| v["error"]["kind"].as_str().unwrap_or("ok"))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "handshake",
+            "ok",
+            "parse",
+            "parse",
+            "unknown_method",
+            "core",
+            "params",
+            "core",
+            "params",
+            "ok"
+        ]
+    );
+    assert!(out[2]["id"].is_null());
+    assert_eq!(out[7]["error"]["code"], 1);
+    assert_eq!(out[7]["error"]["message"], "nosuch does not exist.");
+    assert_eq!(out[5]["error"]["code"], 2);
+    assert!(out[9]["result"].as_array().is_some());
+    assert_eq!(snapshot(&r), before, "a refused request wrote something");
+}
+
+// TESTMASTER: id=tft-3 tier=? parallel=no
+#[test]
+fn rpc_tft_3_a_kill_mid_write_leaves_the_old_or_the_new_bytes() {
+    use std::io::Write;
+    // A large file makes each write take a while.
+    let mut base = String::new();
+    for i in 0..3000 {
+        base.push_str(&format!(
+            "Host h{i}\n    HostName 10.0.{}.{}\n    User u\n\n",
+            i / 250,
+            i % 250
+        ));
+    }
+    let (r, _) = twin_homes(&[("config", &base)]);
+    let config = r.at(".ssh/config");
+    let a = base.replacen(
+        "Host h0\n    HostName 10.0.0.0\n    User u\n",
+        "Host h0\n    HostName 10.0.0.0\n    User a\n",
+        1,
+    );
+    let b = base.replacen(
+        "Host h0\n    HostName 10.0.0.0\n    User u\n",
+        "Host h0\n    HostName 10.0.0.0\n    User b\n",
+        1,
+    );
+    for delay in [5u64, 15, 30, 60, 90] {
+        let mut child = r
+            .cmd()
+            .args(["--no-backup", "rpc"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{HELLO}").unwrap();
+        for n in 0..400 {
+            let user = if n % 2 == 0 { "a" } else { "b" };
+            writeln!(
+                input,
+                r#"{{"id":{n},"method":"set","params":{{"name":"h0","pairs":["User","{user}"]}}}}"#
+            )
+            .unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        drop(input);
+        let now = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            now == base || now == a || now == b,
+            "a partial file after a kill at {delay} ms: {} bytes",
+            now.len()
+        );
+    }
+}
+
+// TESTMASTER: id=tft-5 tier=? parallel=no
+#[test]
+fn rpc_tft_5_a_version_mismatch_is_one_line_and_a_nonzero_exit() {
+    let (r, _) = twin_homes(&[("config", "Host a\n    HostName a\n")]);
+    for hello in [
+        r#"{"id":0,"method":"hello","params":{"protocol":2}}"#,
+        r#"{"id":0,"method":"hello","params":{"protocol":1,"version":"0.0.0-other"}}"#,
+    ] {
+        let (out, code) = rpc_session(&r, None, &[hello, r#"{"id":1,"method":"rows"}"#]);
+        assert_eq!(code, 2, "{out:?}");
+        assert_eq!(out.len(), 1, "the server stops after the mismatch: {out:?}");
+        assert_eq!(out[0]["error"]["kind"], "version");
+        let msg = out[0]["error"]["message"].as_str().unwrap();
+        assert!(
+            !msg.contains('\n') && msg.contains("speaks rpc protocol 1"),
+            "{msg}"
+        );
+    }
+    let version = format!(
+        r#"{{"id":0,"method":"hello","params":{{"protocol":1,"version":"{}"}}}}"#,
+        env!("CARGO_PKG_VERSION")
+    );
+    let (out, code) = rpc_session(&r, None, &[&version]);
+    assert_eq!(code, 0);
+    assert_eq!(out[0]["result"]["protocol"], 1);
+}
+
+#[test]
+fn rpc_probe_events_stream_and_cancel_stops_the_probe() {
+    use std::io::{BufRead, BufReader, Write};
+    let (home, stub) = auto_home();
+    std::fs::write(home.at("slow"), "").unwrap();
+    let before = ssh_state(&home);
+    let mut child = home
+        .cmd()
+        .env("RUSTORM_SSH", &stub)
+        .args(["rpc"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    writeln!(input, "{HELLO}").unwrap();
+    writeln!(
+        input,
+        r#"{{"id":1,"method":"reconcile","params":{{"probe":true,"timeout":1}}}}"#
+    )
+    .unwrap();
+    // Wait for a probe to start, then cancel.
+    let log = home.at("ssh.log");
+    let start = std::time::Instant::now();
+    while !log.exists() && start.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    writeln!(
+        input,
+        r#"{{"id":2,"method":"cancel","params":{{"request":1}}}}"#
+    )
+    .unwrap();
+    drop(input);
+    let lines: Vec<serde_json::Value> = BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map(|l| serde_json::from_str(&l.unwrap()).unwrap())
+        .collect();
+    child.wait().unwrap();
+    let reply = lines
+        .iter()
+        .find(|v| v["id"] == 1 && v.get("result").is_some())
+        .unwrap();
+    assert_eq!(reply["result"]["plan"]["cancelled"], true, "{reply}");
+    assert!(lines
+        .iter()
+        .any(|v| v["id"] == 2 && v.get("result").is_some()));
+    assert_eq!(ssh_state(&home), before);
+}
+
+/// edit-3: `rustorm editor NAME` resolves an alias to its primary name and
+/// hands the terminal to `rustorm-tui --config <file> --edit <primary>`,
+/// passing `--no-backup` through. `RUSTORM_TUI` names the TUI binary.
+#[cfg(unix)]
+#[test]
+fn edit_3_editor_runs_the_tui_on_the_host() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new();
+    let config = home.file(
+        "config",
+        "Host vps box\n    HostName vps.example.com\n    User root\n",
+    );
+    let c = config.to_str().unwrap();
+    let argv = home.at("argv");
+    let stub = home.file(
+        "fake-tui",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nexit 7\n",
+            argv.display()
+        ),
+    );
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = home.cmd();
+    cmd.env("RUSTORM_TUI", &stub)
+        .args(["--no-backup", "-c", c, "editor", "box"]);
+    let out = cmd.output().unwrap();
+    // exec: the TUI's own exit status is rustorm's.
+    assert_eq!(out.status.code(), Some(7), "{}", err(&out));
+    assert_eq!(
+        std::fs::read_to_string(&argv).unwrap(),
+        format!("--config\n{c}\n--edit\nvps\n--no-backup\n")
+    );
+}
+
+/// edit-4: an unknown NAME fails like `show` and never starts the TUI;
+/// a missing TUI binary is exit 2 with the fix named.
+#[test]
+fn edit_4_editor_unknown_host_or_missing_tui() {
+    let home = Home::new();
+    let config = home.file("config", MOVE_FIXTURE);
+    let c = config.to_str().unwrap();
+    let mut cmd = home.cmd();
+    cmd.env("RUSTORM_TUI", "/nonexistent/rustorm-tui")
+        .args(["-c", c, "editor", "nope"]);
+    let out = cmd.output().unwrap();
+    assert_eq!(
+        (out.status.code(), err(&out)),
+        (Some(1), "error: nope does not exist.\n".into())
+    );
+    let mut cmd = home.cmd();
+    cmd.env("RUSTORM_TUI", "/nonexistent/rustorm-tui")
+        .args(["-c", c, "editor", "vps"]);
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        err(&out).starts_with("error: cannot start /nonexistent/rustorm-tui:"),
+        "{}",
+        err(&out)
+    );
+}
+
+/// cmbsec-5: `--file-section FILE=SECTION` through the binary; the FILE
+/// part may be another path to the same file, and a FILE that is not an
+/// input, an empty section or a file named twice is exit 2.
+#[test]
+fn cmbsec_5_cli_file_section() {
+    let home = Home::new();
+    let a = home.file("df-austin", "Host p62\n    HostName 192.0.2.62\n");
+    let e = home.file("df-evant", "Host e1\n    HostName e1.lan\n");
+    let (a, e) = (a.to_str().unwrap(), e.to_str().unwrap());
+    let mut cmd = home.cmd();
+    let spec = format!("{e}=evant team");
+    cmd.args(["combine", a, e, "--file-section", &spec, "--stdout"]);
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", err(&out));
+    let t = text(&out);
+    assert!(t.contains("section: evant team"), "{t}");
+    let evant = t.find("Host e1").unwrap();
+    let other = t.find("section: other").unwrap();
+    assert!(evant < other && other < t.find("Host p62").unwrap(), "{t}");
+    for (spec, msg) in [
+        (
+            "nope=x".to_string(),
+            "error: --file-section nope=x: use FILE=SECTION with FILE one of the files.\n"
+                .to_string(),
+        ),
+        (
+            format!("{e}="),
+            format!("error: --file-section {e}=: the section name is empty.\n"),
+        ),
+    ] {
+        let mut cmd = home.cmd();
+        cmd.args(["combine", a, e, "--file-section", &spec, "--stdout"]);
+        let out = cmd.output().unwrap();
+        assert_eq!((out.status.code(), err(&out)), (Some(2), msg));
+    }
+    let mut cmd = home.cmd();
+    let (x, y) = (format!("{e}=one"), format!("{e}=two"));
+    cmd.args(["combine", a, e, "--file-section", &x, "--file-section", &y]);
+    let out = cmd.output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        err(&out).contains("names") && err(&out).contains("twice"),
+        "{}",
+        err(&out)
     );
 }

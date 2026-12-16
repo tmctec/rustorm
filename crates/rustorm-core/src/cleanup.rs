@@ -23,7 +23,9 @@
 //! [`Workspace::save`], and no file is ever deleted.
 
 use std::io::Read;
-use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(not(windows))]
+use std::net::TcpStream;
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -36,6 +38,7 @@ use crate::keys::is_multi_valued;
 use crate::model::HostBlock;
 use crate::ops::Env;
 use crate::reconcile::{key_diffs, same_definition, BlockRef, Decision, PairKind, ReconcileReport};
+use crate::resolve::{Outcome, ProbeEvent, ResolvePlan, Rule};
 use crate::workspace::{Change, Workspace, WorkspaceLocation};
 use crate::{Error, Result};
 
@@ -163,7 +166,7 @@ impl ProbeResult {
 
 /// Where a definition connects, resolved the way ssh resolves it through
 /// `Host *`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Endpoint {
     /// `User`, else `$USER` (empty when unknown).
     pub user: String,
@@ -231,6 +234,9 @@ pub enum Action {
     DropDead,
     /// The later names join the first name's `Host` line (`--fold`).
     Fold,
+    /// Automatic resolution (D39–D41) writes the set's result into one
+    /// definition and removes the others.
+    Resolve,
 }
 
 /// A finding's recommendation.
@@ -258,6 +264,12 @@ pub struct Finding {
     /// The index into [`CleanupReport::pairs`] of a same-name finding.
     #[serde(skip)]
     pub pair: Option<usize>,
+    /// The rule of the automatic resolution of a same-name finding's set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule: Option<Rule>,
+    /// The index into [`CleanupReport::plan`] of a same-name finding's set.
+    #[serde(skip)]
+    pub resolve: Option<usize>,
     /// Same name: the copy matches (D30).
     #[serde(skip)]
     pub identical: bool,
@@ -278,16 +290,26 @@ impl Finding {
         h
     }
 
-    fn recompute(&mut self) {
+    fn recompute(&mut self, plan: &ResolvePlan) {
+        self.rule = self.resolve.map(|i| plan.items[i].rule);
         self.recommendation = match self.kind {
-            FindingKind::SameName => self.recommend_pair(),
+            FindingKind::SameName => self.recommend_pair(plan),
             FindingKind::Dead => self.recommend_dead(),
             FindingKind::SameTarget => self.recommend_target(),
         };
     }
 
-    fn recommend_pair(&self) -> Recommendation {
+    fn recommend_pair(&self, plan: &ResolvePlan) -> Recommendation {
         let (live, copy) = (&self.definitions[0], &self.definitions[1]);
+        let item = self.resolve.map(|i| &plan.items[i]);
+        if let Some(it) = item.filter(|it| it.rule != Rule::Identical) {
+            if it.outcome == Outcome::Resolved {
+                return rec(Some(Action::Resolve), it.reason.clone());
+            }
+            if it.rule == Rule::NoneLogsIn {
+                return rec(None, it.reason.clone());
+            }
+        }
         if self.identical {
             return rec(
                 Some(Action::DropIdentical),
@@ -314,7 +336,10 @@ impl Finding {
             ),
             (true, true) => rec(
                 None,
-                "both work and differ; decide with rustorm reconcile".to_string(),
+                item.map_or_else(
+                    || "both work and differ".to_string(),
+                    |it| it.reason.clone(),
+                ),
             ),
             (false, false) => rec(None, "both fail; nothing to recommend".to_string()),
         }
@@ -386,6 +411,9 @@ pub struct CleanupReport {
     /// The reconcile pairs the same-name findings come from.
     #[serde(skip)]
     pub pairs: ReconcileReport,
+    /// The automatic resolution of every same-name set (D39–D41).
+    #[serde(skip)]
+    pub plan: ResolvePlan,
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -408,16 +436,31 @@ impl CleanupReport {
 
     /// The text report: each finding's heading, one line per definition,
     /// its recommendation, a blank line between findings, then
-    /// [`CleanupReport::summary`]. Ends in `\n`.
+    /// [`CleanupReport::auto_summary`] and [`CleanupReport::summary`]. Ends
+    /// in `\n`.
     pub fn text(&self) -> String {
         let mut out = String::new();
         for f in &self.findings {
             out.push_str(&finding_text(f));
             out.push('\n');
         }
+        if !self.findings.is_empty() {
+            out.push_str(&self.auto_summary());
+            out.push('\n');
+        }
         out.push_str(&self.summary());
         out.push('\n');
         out
+    }
+
+    /// `2 resolved automatically, 1 need you.`: the findings `--apply`
+    /// takes, and the others (folds included, since `--apply` never folds).
+    pub fn auto_summary(&self) -> String {
+        let auto = self.applicable().len();
+        format!(
+            "{auto} resolved automatically, {} need you.",
+            self.findings.len() - auto
+        )
     }
 
     /// Findings with an action `--apply` takes: everything but folds and
@@ -459,6 +502,7 @@ impl CleanupReport {
     /// Records `result` on every definition `target` probes, then
     /// recomputes the recommendations.
     pub fn record(&mut self, target: &ProbeTarget, result: &ProbeResult) {
+        let plan = &self.plan;
         for f in &mut self.findings {
             let mut hit = false;
             for d in &mut f.definitions {
@@ -472,7 +516,7 @@ impl CleanupReport {
                 }
             }
             if hit {
-                f.recompute();
+                f.recompute(plan);
             }
         }
     }
@@ -493,6 +537,35 @@ impl CleanupReport {
             self.record(&targets[i], &result);
             on_result(&targets[i], &result);
         });
+    }
+
+    /// Replaces the automatic plan with `plan` (one probed elsewhere, such
+    /// as on a UI's background thread) and recomputes the recommendations.
+    pub fn set_plan(&mut self, plan: ResolvePlan) {
+        self.plan = plan;
+        let plan = &self.plan;
+        for f in &mut self.findings {
+            f.recompute(plan);
+        }
+    }
+
+    /// Logs in with every side of each contradicting same-name set, and
+    /// with its merged candidates when no side does, through `prober` (an
+    /// [`SshProber`]: resolution decides by login, D40), then recomputes
+    /// the recommendations. See [`ResolvePlan::probe`].
+    pub fn probe_plan(
+        &mut self,
+        prober: &dyn Prober,
+        timeout: Duration,
+        jobs: usize,
+        cancel: Option<&AtomicBool>,
+        on_event: &mut dyn FnMut(&ProbeEvent),
+    ) {
+        self.plan.probe(prober, timeout, jobs, cancel, on_event);
+        let plan = &self.plan;
+        for f in &mut self.findings {
+            f.recompute(plan);
+        }
     }
 
     /// The index of the same-target finding holding `host`, for
@@ -618,9 +691,8 @@ pub fn tcp_probe(host: &str, port: u16, timeout: Duration) -> ProbeResult {
         if left.is_zero() {
             return ProbeResult::new(ProbeStatus::Timeout, Some("connect timed out".into()));
         }
-        match TcpStream::connect_timeout(&addr, left) {
-            Ok(stream) => {
-                drop(stream);
+        match connect(&addr, left) {
+            Ok(()) => {
                 return ProbeResult::new(ProbeStatus::Works, None);
             }
             Err(e) => {
@@ -635,6 +707,76 @@ pub fn tcp_probe(host: &str, port: u16, timeout: Duration) -> ProbeResult {
         }
     }
     last
+}
+
+/// Opens and closes a TCP connection to `addr` within `timeout`.
+#[cfg(not(windows))]
+fn connect(addr: &SocketAddr, timeout: Duration) -> std::io::Result<()> {
+    TcpStream::connect_timeout(addr, timeout).map(drop)
+}
+
+/// Opens and closes a TCP connection to `addr` within `timeout`.
+///
+/// Windows answers a refused connection by sending the SYN again, so the
+/// refusal surfaces only after about two seconds and a short timeout hides
+/// it. Each attempt here sends one SYN, which reports a refusal at once;
+/// an attempt that gets no answer is made again until `timeout` is over.
+#[cfg(windows)]
+fn connect(addr: &SocketAddr, timeout: Duration) -> std::io::Result<()> {
+    use socket2::{Domain, Socket, Type};
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let socket = Socket::new(Domain::for_address(*addr), Type::STREAM, None)?;
+        // Without the option the connect still works, only slower to refuse.
+        let _ = send_one_syn(&socket);
+        match socket.connect_timeout(&(*addr).into(), left) {
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            // A server that accepts and hangs up at once leaves a hang-up
+            // with no OS error; the socket still names its peer.
+            Err(e) if e.raw_os_error().is_none() && socket.peer_addr().is_ok() => return Ok(()),
+            done => return done,
+        }
+    }
+}
+
+/// Turns SYN retransmission off for `socket` (`SIO_TCP_INITIAL_RTO`).
+#[cfg(windows)]
+fn send_one_syn(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAIoctl, SIO_TCP_INITIAL_RTO, SOCKET, TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS,
+        TCP_INITIAL_RTO_PARAMETERS,
+    };
+    let params = TCP_INITIAL_RTO_PARAMETERS {
+        Rtt: u16::MAX, // unspecified: the system's own
+        MaxSynRetransmissions: TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS as u8,
+    };
+    let mut returned = 0u32;
+    // SAFETY: the socket is open for the whole call, `params` and
+    // `returned` outlive it, the size is that of `params`, and without an
+    // OVERLAPPED the call completes before it returns.
+    let rc = unsafe {
+        WSAIoctl(
+            socket.as_raw_socket() as SOCKET,
+            SIO_TCP_INITIAL_RTO,
+            (&raw const params).cast(),
+            size_of::<TCP_INITIAL_RTO_PARAMETERS>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// The `--auth` probe: `ssh -F <temp> -o BatchMode=yes -o
@@ -759,7 +901,10 @@ impl Prober for SshProber {
                 Ok(None) if Instant::now() >= deadline => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
+                    // A process ssh started (a ProxyJump hop) may still
+                    // hold stderr open; the reader thread is left to end
+                    // with it rather than holding the probe past its bound.
+                    drop(reader);
                     return ProbeResult::new(ProbeStatus::Timeout, Some("ssh timed out".into()));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
@@ -881,7 +1026,7 @@ fn expand_host(value: &str, name: &str) -> String {
     out
 }
 
-fn resolve(chain: &[&HostBlock], name: &str, env: &Env) -> Endpoint {
+pub(crate) fn resolve_endpoint(chain: &[&HostBlock], name: &str, env: &Env) -> Endpoint {
     let hostname =
         first_value(chain, "HostName").map_or_else(|| name.to_string(), |h| expand_host(&h, name));
     let user = first_value(chain, "User")
@@ -905,7 +1050,7 @@ fn resolve(chain: &[&HostBlock], name: &str, env: &Env) -> Endpoint {
 
 /// The temp config text of `chain`: each block, `Include` lines left out,
 /// separated by blank lines (D35).
-fn chain_text(chain: &[&HostBlock]) -> String {
+pub(crate) fn chain_text(chain: &[&HostBlock]) -> String {
     let mut parts = Vec::new();
     for b in chain {
         let mut t = String::new();
@@ -967,7 +1112,7 @@ impl Workspace {
         env: &Env,
     ) -> Definition {
         let chain = probe_chain(self, at, stars, rank);
-        let endpoint = resolve(&chain, name, env);
+        let endpoint = resolve_endpoint(&chain, name, env);
         Definition {
             role,
             name: name.to_string(),
@@ -1042,6 +1187,8 @@ impl Workspace {
                 definitions: defs,
                 recommendation: rec(None, String::new()),
                 pair: Some(i),
+                rule: None,
+                resolve: None,
                 identical: p.kind == PairKind::Identical,
                 differs: Vec::new(),
             });
@@ -1089,6 +1236,8 @@ impl Workspace {
                     ],
                     recommendation: rec(None, String::new()),
                     pair: None,
+                    rule: None,
+                    resolve: None,
                     identical: false,
                     differs: dead_adds(self.host(fa), self.host(fb)),
                 });
@@ -1112,7 +1261,7 @@ impl Workspace {
                 continue;
             }
             let chain = probe_chain(self, b.at, &stars, &b.rank);
-            let endpoint = resolve(&chain, &names[0], env);
+            let endpoint = resolve_endpoint(&chain, &names[0], env);
             reps.push((b, names, endpoint));
         }
         let key = |e: &Endpoint| {
@@ -1163,17 +1312,32 @@ impl Workspace {
                 definitions: defs,
                 recommendation: rec(None, String::new()),
                 pair: None,
+                rule: None,
+                resolve: None,
                 identical: false,
                 differs,
             });
         }
+        let plan = self.resolve_plan(scope, env);
         for f in &mut findings {
-            f.recompute();
+            if f.kind == FindingKind::SameName {
+                let (a, b) = (&f.definitions[0].block, &f.definitions[1].block);
+                f.resolve = plan.items.iter().position(|it| {
+                    let has = |x: &BlockRef| {
+                        it.sides
+                            .iter()
+                            .any(|s| s.block.file == x.file && s.block.line == x.line)
+                    };
+                    has(a) && has(b)
+                });
+            }
+            f.recompute(&plan);
         }
         CleanupReport {
             findings,
             hosts: self.host_count(),
             pairs,
+            plan,
         }
     }
 
@@ -1254,6 +1418,9 @@ impl Workspace {
         let mut decisions: Vec<(usize, Decision)> = Vec::new();
         for &i in &chosen {
             let f = &report.findings[i];
+            if f.recommendation.action == Some(Action::Resolve) {
+                continue;
+            }
             let Some(p) = f.pair else { continue };
             let old = &report.pairs.items[p];
             let live = old.live.as_ref().expect("live side");
@@ -1290,6 +1457,37 @@ impl Workspace {
                     files.push(f);
                 }
             }
+        }
+        // Automatic resolutions, against a plan built again after the
+        // changes above and carrying the report's decisions.
+        let items: Vec<usize> = chosen
+            .iter()
+            .filter(|&&i| report.findings[i].recommendation.action == Some(Action::Resolve))
+            .filter_map(|&i| report.findings[i].resolve)
+            .collect();
+        if !items.is_empty() {
+            let wanted: Vec<&str> = items
+                .iter()
+                .map(|&i| report.plan.items[i].name.as_str())
+                .collect();
+            // Carry only the sets being applied: a set the steps above
+            // removed (an identical copy dropped) is gone from the fresh
+            // plan, and that is not a change on disk.
+            let mut old = report.plan.clone();
+            old.items.retain(|it| wanted.contains(&it.name.as_str()));
+            let mut fresh = self.resolve_plan(None, &Env::default());
+            old.carry(&mut fresh).map_err(Error::CleanupStale)?;
+            fresh.items.retain(|it| wanted.contains(&it.name.as_str()));
+            let change = self.apply_plan(&fresh).map_err(|e| match e {
+                Error::ReconcileStale(h) => Error::CleanupStale(h),
+                other => other,
+            })?;
+            for f in change.files {
+                if !files.contains(&f) {
+                    files.push(f);
+                }
+            }
+            messages.extend(change.messages);
         }
         for &i in &chosen {
             let f = &report.findings[i];

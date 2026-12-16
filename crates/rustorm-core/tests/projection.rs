@@ -71,7 +71,12 @@ fn python(code: &str, input: &str) -> String {
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "python failed on:\n{input}");
-    String::from_utf8(out.stdout).unwrap()
+    text_of(out.stdout)
+}
+
+/// A child's output; Python and jq end lines in `\r\n` on Windows.
+fn text_of(stdout: Vec<u8>) -> String {
+    String::from_utf8(stdout).unwrap().replace("\r\n", "\n")
 }
 
 // read-1: only the named keys print, in order; no Host line without Host in the filter.
@@ -397,7 +402,7 @@ fn read_18_json_parses_back_with_jq() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     assert_eq!(
-        String::from_utf8(out.stdout).unwrap(),
+        text_of(out.stdout),
         "buildbox\t10.0.4.12\tprod;austin;db\tNULL\nplain\tplain.example.com\t\tNULL\n"
     );
 }

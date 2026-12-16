@@ -7,21 +7,22 @@ rustorm manages the hosts in your `~/.ssh/config` from the command line, a termi
 From the repository root:
 
 ```
-make prereqs        # installs the Rust toolchain and cargo-deny if missing
-make install        # builds and symlinks rustorm, rustorm-tui and rustorm-gui into ~/.local/bin
+make prereqs        # installs the Rust and Go toolchains if missing
+make install        # builds and symlinks the four programs into ~/.local/bin
 ```
 
-`make install-production` copies optimized binaries instead of symlinks. `make uninstall` removes all three.
+`make install-production` copies optimized binaries instead of symlinks. `make uninstall` removes all four.
 
-## The three programs
+## The four programs
 
 | Program | What it is | Start it with |
 |---|---|---|
 | `rustorm` | Command-line tool, one host operation per call | `rustorm list` |
 | `rustorm-tui` | Full-screen terminal UI | `rustorm-tui` |
 | `rustorm-gui` | Desktop window | `rustorm-gui` |
+| `rustorm-gpui` | The same desktop window, with smoother scrolling and filtering on a config of a thousand hosts or more | `rustorm-gpui` |
 
-All three read `~/.ssh/config` by default. `--config FILE` or the `RUSTORM_CONFIG` environment variable points them at another file; the flag wins when both are set.
+All four read `~/.ssh/config` by default. `--config FILE` or the `RUSTORM_CONFIG` environment variable points them at another file; the flag wins when both are set.
 
 ## Command line
 
@@ -34,6 +35,7 @@ rustorm search 'example\.com'                 # regex over names, aliases, keys 
 rustorm set vps User deploy Port 22           # change keys without restating the URI
 rustorm set vps location "Austin DC" --tag prod   # a note, location or tag, kept as a comment
 rustorm show vps --filter hostname --just-value   # one value, ready for a script
+rustorm editor vps                            # open vps in the terminal editor
 rustorm list --where tags=prod --format csv   # pick hosts by any key, print csv, json or yaml
 rustorm clone rails01 rails02                 # copy a host; HostName follows the new name
 rustorm move vps --section work               # put a host in a section
@@ -42,6 +44,7 @@ rustorm combine ~/.ssh/config ~/.ssh/config.d/cypress   # merge a second file in
 rustorm delete vps                            # remove a host
 rustorm check                                 # report unknown keys, missing files, duplicates
 rustorm cleanup                               # find duplicate hosts and test which definition works
+rustorm reconcile                             # settle hosts that two files define
 rustorm includes                              # the files your Include lines load
 ```
 
@@ -100,15 +103,17 @@ You never need to merge files just to see them together: when your config has an
 rustorm combine ~/.ssh/config ~/.ssh/config.d/cypress          # write the result to ~/.ssh/config
 rustorm combine a.conf b.conf -o merged.conf                   # write it somewhere else
 rustorm combine a.conf b.conf --stdout                         # print it, write nothing
-rustorm combine a.conf b.conf --on-conflict keep               # a name in both files: keep a.conf's
+rustorm combine a.conf b.conf --on-conflict keep               # every name in both files: keep a.conf's
 rustorm combine a.conf b.conf --on-conflict replace            # ...or take b.conf's
-rustorm combine a.conf b.conf --keep nas --replace vps         # decide each conflicting host yourself
+rustorm combine a.conf b.conf --keep nas --replace vps         # decide these two hosts yourself
+rustorm combine a.conf b.conf --on-conflict fail               # list every conflict, write nothing
 rustorm combine ~/.ssh/config ~/.ssh/config.d/old --retire     # then move config.d/old out of the Include wildcard
+rustorm combine df-austin df-evant --file-section df-evant=evant  # put every df-evant host in section evant
 ```
 
-A host name that appears in two files is a conflict. Without `--on-conflict`, `combine` lists every conflict and writes nothing, so it never silently overwrites a host. `--keep HOST` and `--replace HOST` decide one conflict each and win over `--on-conflict`. The file that gets written is backed up first, like every other change. If your config has an `Include` line that still loads one of the files you merged, `combine` warns you; `--retire` instead moves each such file to `~/.ssh/retired/` after the write, so ssh stops loading it. A merged file no `Include` loads stays where it is.
+A host name that appears in two files is a conflict. `combine` resolves what it can by itself (see How duplicates resolve) and prints one line per host with the reason. If any host still needs you, it names the host and writes nothing. `--keep HOST` and `--replace HOST` decide one conflict each and win over every other rule. The file that gets written is backed up first, like every other change. If your config has an `Include` line that still loads one of the files you merged, `combine` warns you; `--retire` instead moves each such file to `~/.ssh/retired/` after the write, so ssh stops loading it. A merged file no `Include` loads stays where it is.
 
-The terminal UI (`M`) and the desktop app (**Combine…**) walk through the same merge: pick the base file and the files to fold in, choose where the result goes, look at a preview of the merged file and its conflicts, decide keep or replace for each conflict, and write. Nothing is written until every conflict is decided, and cancelling leaves every file as it was.
+The terminal UI (`M`) and the desktop app (**Combine…**) walk through the same merge: pick the base file and the files to fold in, choose where the result goes, look at a preview of the merged file, settle the conflicts that need you, and write. Both take a section name per file, and show each conflict side by side with the differences highlighted, so you can take each changed line from either file or both. Nothing is written until every conflict is decided, and cancelling leaves every file as it was.
 
 ## Included files
 
@@ -131,19 +136,32 @@ rustorm add-section evant --file df-evant               # creates the section in
 rustorm dump --file cypress                             # print one included file
 ```
 
+### How duplicates resolve
+
+When a host is defined more than once, `reconcile`, `cleanup` and `combine` pick the definition to keep in this order:
+
+1. **Identical.** The definitions say the same thing; one stays.
+2. **Metadata only.** They differ only in notes, location or tags; the one with metadata stays.
+3. **Superset.** One holds every setting of the others and more; it stays.
+4. **Login test.** The settings contradict each other, so rustorm logs in with ssh to each definition and keeps one that works. It never asks for a password. If several work, it prefers the one you annotated, then the one outside a backup file, then the one in the newer file. Notes and tags from every definition are kept.
+
+A host is left for you only when no login works or the test is off. `--no-probe` turns the login test off, and `--timeout SECS` bounds each login (5 seconds by default). `cleanup` tests with a TCP connection instead, unless you give `--auth`. What you choose yourself always wins.
+
 ### Cleaning up backups and duplicate hosts
 
-A wildcard `Include` loads every file in its directory, backups and old copies included, so ssh may be reading a host from a file you forgot about. `rustorm reconcile` sorts that out host by host. For each host defined in two files it compares the first one ssh reads (the **live** definition) with the later one (the **copy**): if they match apart from comments and spacing they are **identical**; otherwise they **conflict** (a different note, location or tag counts as a difference).
+A wildcard `Include` loads every file in its directory, backups and old copies included, so ssh may be reading a host from a file you forgot about. `rustorm reconcile` sorts that out host by host. For each host defined in two files it compares the first one ssh reads (the **live** definition) with the later one (the **copy**): if they match apart from comments and spacing they are **identical**; otherwise they **conflict** (a different note, location or tag counts as a difference). On its own it prints the plan, one line and a reason per host, and changes nothing. `--apply` writes the plan.
 
 ```
 rustorm reconcile --list                                # what conflicts, what is identical, a diff for each conflict
-rustorm reconcile                                       # on a terminal: each conflict side by side, choose live, copy, or key by key
+rustorm reconcile                                       # the plan: what resolves automatically, and what needs you
+rustorm reconcile --apply                               # write every automatic resolution, with backups
+rustorm reconcile --review                              # ask about each host that needs you, side by side
 rustorm reconcile old --drop-identical                  # remove the copies in `old` that match the live definition
 rustorm reconcile old --take-copy P62 --all-live        # P62 takes the copy's settings; every other conflict keeps the live one
 rustorm reconcile old --add printer --retire            # keep the host only `old` defines, then retire `old`
 ```
 
-Naming a file (`old`) limits the work to the copies in it and also shows its **orphans**, hosts no other file defines: `--add` moves one into your main config, `--keep-live` leaves it out. Once every host in the file is decided, `--retire` moves the file to `~/.ssh/retired/`, out of the `Include` wildcard; nothing is ever deleted, and every file written is backed up first. The terminal UI (`C`) and the desktop app (**Conflicts…** in the sidebar) do the same with the two definitions shown side by side.
+Naming a file (`old`) limits the work to the copies in it and also shows its **orphans**, hosts no other file defines: `--add` moves one into your main config, `--keep-live` leaves it out. Once every host in the file is decided, `--retire` moves the file to `~/.ssh/retired/`, out of the `Include` wildcard; nothing is ever deleted, and every file written is backed up first. `--apply` also retires a backup file, such as `old.bak`, once no host is left in it. The terminal UI (`C`) and the desktop app (**Conflicts…** in the sidebar) do the same with the two definitions shown side by side.
 
 ### Finding duplicates and testing which one works
 
@@ -153,7 +171,7 @@ Naming a file (`old`) limits the work to the copies in it and also shows its **o
 - **dead**: a host defined twice in the same file. ssh never reads the second block.
 - **same target**: two different names that reach the same `user@hostname:port`.
 
-It then tests each definition on its own, the copy that ssh never reads included, and reports `works`, `refused`, `dns failure`, `timeout`, `unreachable` or `auth failure` beside it, with a recommendation: take the copy when only the copy works, keep the live one and drop the copy when only the live one works, drop identical copies and dead blocks. When both work but differ, or both fail, it leaves the host for you (`rustorm reconcile` shows the two side by side).
+It then tests each definition on its own, the copy that ssh never reads included, and reports `works`, `refused`, `dns failure`, `timeout`, `unreachable` or `auth failure` beside it, with a recommendation. Identical, metadata-only and superset copies follow How duplicates resolve. Where the settings contradict and only one definition works, it recommends that one; `--auth` decides the rest by login. A dead block is dropped when ssh reads nothing from it. A host where nothing works is left for you (`rustorm reconcile --review` shows the definitions side by side).
 
 ```
 rustorm cleanup                          # every duplicate, each definition tested with a TCP connect
@@ -184,9 +202,10 @@ rustorm cleanup --fold proof-twin        # make proof-twin an extra name of the 
 | `R` on a section | Rename the section |
 | `n` | Create an empty section |
 | `F` | Focus the file list (shown when the config includes other files); the editor shows the highlighted file, and `Enter` moves into it |
-| `C` | Open Conflicts (when the config includes other files): each host defined in two files, side by side; keep the live one, take the copy, or go key by key, drop identical copies, retire a backup |
-| `M` | Open Combine: pick a base file and the files to fold in, preview the result, `k` keep or `r` replace each conflict, `R` retire the merged files, `Enter` write |
+| `C` | Open Conflicts (when the config includes other files): the hosts defined in two files, what resolves automatically and what needs you, side by side; keep the live one, take the copy, or go key by key, drop identical copies, retire a backup |
+| `M` | Open Combine: pick a base file and the files to fold in, preview the result, `k` keep or `r` replace each conflict that needs you, `R` retire the merged files, `Enter` write |
 | `X` | Open Cleanup: every duplicate host; `p` tests each definition (`P` with an ssh login), `a` applies the highlighted recommendation, `A` all of them, `f` folds a same-target pair |
+| `S` / `T` | In Conflicts, Combine and Cleanup: stop the login tests, or turn them on or off |
 | `o` | Open the editor at the selected host, in the file that holds it |
 | `Ctrl-S` / `Ctrl-R` | In the editor: save, or discard and reload |
 | `Esc` | Cancel a form or prompt, or leave the editor |
@@ -198,7 +217,7 @@ Every table column sorts and filters, including proxy (`ProxyCommand`) and jump 
 
 ## Desktop window
 
-`rustorm-gui` opens a window with the sections in a sidebar, a Hosts tab and an Editor tab.
+`rustorm-gui` and `rustorm-gpui` have the same features and the same shortcuts; pick either. `rustorm-gpui` stays smooth on a config of a thousand hosts or more, where `rustorm-gui` slows down. Each opens a window with the sections in a sidebar, a Hosts tab and an Editor tab.
 
 - Click a column header to sort; click again to reverse. The filter box above each column narrows the rows, and filters combine.
 - Select a row, or move with `↑` `↓`, to edit it in the detail panel: name, connection URI, identity file and section. Clearing the identity file removes it from the host. Save writes the file; Delete asks first. The Editor tab follows the selection, opening on the selected host's `Host` line.
@@ -206,7 +225,7 @@ Every table column sorts and filters, including proxy (`ProxyCommand`) and jump 
 - A host's location, tags and notes also show under the Edit host heading, and the filter box above the table matches them.
 - Add opens the same form empty. Clone and Move to section act on the selected host.
 - New section… under the sidebar creates an empty section; on a file without sections it also creates the catch-all. With a section selected, Rename section… renames it, or merges it into a section that already has the new name.
-- **Combine…** (File > Combine Files…) merges two or more files: choose the base and the files to fold in, preview the result, pick Keep or Replace for each conflict, tick **Retire merged files** if you want them moved out of the `Include` wildcard, and click **Write**. **Cleanup…** (Edit > Clean Up Duplicates…) lists every duplicate host; **Probe** tests each definition in the background, then **Apply**, **Apply all** or **Fold** acts on the results. Both are disabled while the editor has unsaved text.
+- **Combine…** (File > Combine Files…) merges two or more files: choose the base and the files to fold in, preview the result, settle each conflict that needs you (Keep, Replace, or ◀ + ▶ per change), tick **Retire merged files** if you want them moved out of the `Include` wildcard, and click **Write**. **Cleanup…** (Edit > Clean Up Duplicates…) lists every duplicate host; **Probe** tests each definition in the background, then **Apply**, **Apply all** or **Fold** acts on the results. Both are disabled while the editor has unsaved text. **Conflicts…**, **Combine…** and **Cleanup…** log in to the hosts whose settings contradict as they open; **Stop** ends that, and **Probe with ssh** turns it on or off until you quit.
 - With included files the sidebar lists every file with its host count, the table gains a file column, and the editor has a file selector; Save writes only the selected file. Show in Editor on a host opens its file at its `Host` line. Quitting with several unsaved files lists them in one dialog with Save All.
 - Shortcuts: `Cmd-S` (or `Ctrl-S`) save, `Cmd-N` add, `Cmd-F` focus the filter, `Cmd-E` open the editor, `Cmd-1` / `Cmd-2` switch tabs, `Delete` remove the selected host, `Esc` cancel.
 

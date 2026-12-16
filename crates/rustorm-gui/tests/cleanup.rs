@@ -155,7 +155,7 @@ impl Home {
         let mut h = Harness::builder()
             .with_size([1500.0, 1000.0])
             .build_ui_state(|ui, app: &mut App| app.show(ui), app);
-        h.run();
+        settle(&mut h);
         h
     }
 
@@ -215,7 +215,7 @@ fn click(h: &mut Harness<'static, App>, label: &str) {
         .last()
         .unwrap_or_else(|| panic!("no node labelled {label:?}"))
         .click();
-    h.run();
+    settle(h);
 }
 
 fn disabled(h: &Harness<'static, App>, label: &str) -> bool {
@@ -231,7 +231,7 @@ fn open(h: &mut Harness<'static, App>) {
         .last()
         .unwrap()
         .click();
-    h.run();
+    settle(h);
     assert!(h.state().cleanup().is_some(), "Cleanup dialog open");
 }
 
@@ -409,7 +409,7 @@ fn uicln_5_gui_close_abandons_probes_and_writes_nothing() {
     click(&mut h, "Probe");
     assert!(h.state().cleanup().unwrap().probing());
     h.key_press(egui::Key::Escape);
-    h.run();
+    settle(&mut h);
     assert!(h.state().cleanup().is_none(), "Esc closes while probing");
     prober.release_all();
     let until = Instant::now() + Duration::from_secs(5);
@@ -449,7 +449,7 @@ fn uicln_6_gui_no_duplicates_shows_none_and_disables_every_action() {
     // The editor guard refuses the dialog, as Conflicts is refused.
     click(&mut h, "Close");
     h.state_mut().set_editor_text("Host a\n    HostName x\n");
-    h.run();
+    settle(&mut h);
     assert!(disabled(&h, "Cleanup…"));
     h.state_mut().open_cleanup();
     assert!(h.state().cleanup().is_none());
@@ -468,7 +468,7 @@ fn gui_no_backup_cleanup_writes_no_backup() {
     let mut h = Harness::builder()
         .with_size([1500.0, 1000.0])
         .build_ui_state(|ui, app: &mut App| app.show(ui), app);
-    h.run();
+    settle(&mut h);
     open(&mut h);
     click(&mut h, "Probe");
     wait(&mut h, "every probe", |a| !a.cleanup().unwrap().probing());
@@ -476,11 +476,20 @@ fn gui_no_backup_cleanup_writes_no_backup() {
     let ws = cli.load();
     let mut report = ws.cleanup_report(None, &cli.env());
     let prober = Gated::new(true);
-    report.probe(prober.as_ref(), DEFAULT_TIMEOUT, DEFAULT_JOBS, None, &mut |_, _| {});
+    report.probe(
+        prober.as_ref(),
+        DEFAULT_TIMEOUT,
+        DEFAULT_JOBS,
+        None,
+        &mut |_, _| {},
+    );
     let mut ws = cli.load();
     ws.apply_cleanup(&report, &report.applicable()).unwrap();
     ws.save(WriteOptions { no_backup: true }).unwrap();
     assert_eq!(gui.snapshot(), cli.snapshot());
-    assert!(!gui.snapshot().keys().any(|p| p.to_string_lossy().ends_with('~')));
+    assert!(!gui
+        .snapshot()
+        .keys()
+        .any(|p| p.to_string_lossy().ends_with('~')));
     assert_eq!(h.state().last_backup(), None);
 }
